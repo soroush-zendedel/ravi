@@ -2,6 +2,7 @@
 #include "common.h"
 #include "configuration.h"
 #include "log.h"
+#include "ravi-tui.h"
 
 #include "cli-context.h"
 #ifdef LLAMA_AFSUN
@@ -10,6 +11,12 @@
 #endif
 
 #include <signal.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -39,6 +46,51 @@ int llama_cli(int argc, char ** argv) {
     if (argc >= 2 && (std::string(argv[1]) == "config" || std::string(argv[1]) == "models" ||
                       std::string(argv[1]) == "profiles")) {
         return ravi_configuration_cli(argc, argv);
+    }
+
+    const std::string executable = argc > 0 ? argv[0] : "";
+    const size_t slash = executable.find_last_of('/');
+    const bool ravi_binary = (slash == std::string::npos ? executable : executable.substr(slash + 1)) == "ravi";
+    const bool explicit_tui = ravi_binary && argc == 2 && std::string(argv[1]) == "tui";
+    const bool implicit_tui = ravi_binary && argc == 1 && ::isatty(STDIN_FILENO) && ::isatty(STDOUT_FILENO);
+    if (explicit_tui || implicit_tui) {
+        char executable_path[4096];
+        const ssize_t executable_length = ::readlink("/proc/self/exe", executable_path, sizeof(executable_path) - 1);
+        const std::string session_program = executable_length > 0
+            ? std::string(executable_path, static_cast<size_t>(executable_length)) : executable;
+        for (;;) {
+            std::string profile;
+            const int action = ravi_tui_run(profile);
+            if (action < 0) return 1;
+            if (action == 0) return 0;
+
+            char profile_option[] = "--profile";
+            char * session_argv[] = {const_cast<char *>(session_program.c_str()), profile_option, profile.data(), nullptr};
+
+            struct sigaction ignore{};
+            struct sigaction old_int{};
+            struct sigaction old_term{};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset(&ignore.sa_mask);
+            sigaction(SIGINT, &ignore, &old_int);
+            sigaction(SIGTERM, &ignore, &old_term);
+            const pid_t child = ::fork();
+            if (child == 0) {
+                // execvp dispatches argv directly; no shell parses profile data.
+                if (session_program.find('/') != std::string::npos) ::execv(session_program.c_str(), session_argv);
+                else ::execvp(session_program.c_str(), session_argv);
+                std::fprintf(stderr, "Ravi: cannot launch selected session: %s\n", std::strerror(errno));
+                _exit(127);
+            }
+            if (child < 0) {
+                std::fprintf(stderr, "Ravi: cannot start session process: %s\n", std::strerror(errno));
+            } else {
+                int status = 0;
+                while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+            }
+            sigaction(SIGINT, &old_int, nullptr);
+            sigaction(SIGTERM, &old_term, nullptr);
+        }
     }
 
     common_params params;

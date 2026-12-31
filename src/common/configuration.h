@@ -42,6 +42,8 @@ ravi_model_discovery ravi_configuration_discover_models(const ravi_configuration
 bool ravi_configuration_set_profile(ravi_configuration & config, const std::string & name,
                                     const std::map<std::string, std::string> & settings, bool merge,
                                     std::string & error);
+bool ravi_configuration_edit_profile(ravi_configuration & config, const std::string & name,
+                                     const std::map<std::string, std::string> & settings, std::string & error);
 bool ravi_configuration_select_profile(ravi_configuration & config, const std::string & name, std::string & error);
 bool ravi_configuration_delete_profile(ravi_configuration & config, const std::string & name);
 bool ravi_configuration_apply_profile(const ravi_configuration & config, const std::string & name,

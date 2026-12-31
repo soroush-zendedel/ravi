@@ -3,6 +3,8 @@
 set(TARGET llama-cli-impl)
 
 add_library(${TARGET} cli.cpp
+                      ravi-tui.cpp
+                      ravi-tui.h
                       cli-client.cpp
                       cli-context.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

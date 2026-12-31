@@ -410,6 +410,20 @@ bool ravi_configuration_set_profile(ravi_configuration & config, const std::stri
     return true;
 }
 
+bool ravi_configuration_edit_profile(ravi_configuration & config, const std::string & name,
+                                     const std::map<std::string, std::string> & settings, std::string & error) {
+    if (!config.profiles.count(name)) {
+        error = "profile does not exist: " + name;
+        return false;
+    }
+    ravi_configuration_profile replacement;
+    replacement.name = name;
+    replacement.settings = settings;
+    if (!validate_profile(replacement, error)) return false;
+    config.profiles[name] = std::move(replacement);
+    return true;
+}
+
 bool ravi_configuration_select_profile(ravi_configuration & config, const std::string & name, std::string & error) {
     if (!config.profiles.count(name)) {
         error = "profile does not exist: " + name;
