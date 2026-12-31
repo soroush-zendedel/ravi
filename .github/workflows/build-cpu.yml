@@ -42,6 +42,13 @@ jobs:
         run: |
           scripts/package-ravi-runtime.sh build/release "$RUNNER_TEMP/ravi-package"
           mkdir "$RUNNER_TEMP/ravi-extract"
-          tar -xzf "$RUNNER_TEMP/ravi-package/ravi-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/ravi-extract"
-          "$RUNNER_TEMP/ravi-extract/ravi-linux-x86_64/bin/ravi" --version
-          "$RUNNER_TEMP/ravi-extract/ravi-linux-x86_64/bin/llama-server" --help >/dev/null
+          archive=$(find "$RUNNER_TEMP/ravi-package" -maxdepth 1 -type f -name 'ravi-v*-linux-x86_64.tar.gz' -print -quit)
+          test -n "$archive"
+          archive_name=${archive##*/}
+          runtime_name=${archive_name%.tar.gz}
+          archive_root=$(tar -tzf "$archive" | sed -n '1p')
+          archive_root=${archive_root%/}
+          test "$archive_root" = "$runtime_name"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/ravi-extract"
+          "$RUNNER_TEMP/ravi-extract/$runtime_name/bin/ravi" --version
+          "$RUNNER_TEMP/ravi-extract/$runtime_name/bin/llama-server" --help >/dev/null
