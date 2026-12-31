@@ -63,6 +63,9 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         for (int i = 0; i < n; ++i) {
             batch.add(tokens[i], pos++, 0, i == n - 1);
         }
+        // Pause never aborts a partially evaluated graph: finish this one
+        // llama_process call (at most n_batch prompt tokens, or one response
+        // token), then block before sampling or scheduling another decode.
         int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         output.check();
         if (rc != 0) {
@@ -191,6 +194,8 @@ int afsun_run(common_params & params) {
         afsun_output output(interrupted);
         output.authorize(params.afsun_device, params.afsun_layout);
         output.focus();
+        // CPU worker 0 services the same adapter synchronously while this
+        // producer waits in decode. It aborts only for terminal cancellation.
         llama_set_abort_callback(ctx, [](void * data) {
             return static_cast<afsun_output *>(data)->cancelled();
         }, &output);

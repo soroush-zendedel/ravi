@@ -44,6 +44,10 @@ size_t afsun_utf8_prefix(const std::string & text) {
 }
 
 afsun_output::afsun_output(const std::atomic<bool> & interrupted) : interrupted(interrupted) {
+    connect_socket();
+}
+
+void afsun_output::connect_socket() {
     const char * runtime = getenv("XDG_RUNTIME_DIR");
     const char * home = getenv("HOME");
     std::string root = runtime ? runtime : home ? std::string(home) + "/.cache" : "";
@@ -58,6 +62,7 @@ afsun_output::afsun_output(const std::atomic<bool> & interrupted) : interrupted(
     if (fd < 0 || connect(fd, (sockaddr *) &addr, sizeof(addr)) < 0) {
         if (fd >= 0) {
             close(fd);
+            fd = -1;
         }
         throw afsun_error("cannot connect to Afsun external socket");
     }
@@ -67,13 +72,28 @@ afsun_output::~afsun_output() {
     close(fd); // disconnect cancels any outstanding work
 }
 
-bool afsun_output::cancelled() const {
-    // Called from CPU graph execution. Only the producer reads and parses replies.
-    pollfd p{fd, POLLIN, 0};
-    return interrupted.load() || !buffer.empty() || poll(&p, 1, 0) != 0;
+[[noreturn]] void afsun_output::fail(const std::string & message) {
+    if (failure.empty()) {
+        failure = message;
+        shutdown(fd, SHUT_RDWR); // discard pending text; never reconnect an ended session
+    }
+    throw afsun_error(failure);
 }
 
-bool afsun_output::ready(clock::time_point deadline) const {
+bool afsun_output::cancelled() noexcept {
+    try {
+        service();
+        return false;
+    } catch (const std::exception & e) {
+        if (failure.empty()) {
+            failure = e.what();
+            shutdown(fd, SHUT_RDWR);
+        }
+        return true;
+    }
+}
+
+bool afsun_output::ready(clock::time_point deadline) {
     while (!interrupted.load()) {
         auto remaining = ceil<milliseconds>(deadline - clock::now());
         pollfd p{fd, POLLIN, 0};
@@ -82,33 +102,38 @@ bool afsun_output::ready(clock::time_point deadline) const {
             return true;
         }
         if (rc < 0 && errno != EINTR) {
-            throw afsun_error("socket poll failed");
+            fail("socket poll failed");
         }
         if (clock::now() >= deadline) {
             return false;
         }
     }
-    throw afsun_error("interrupted");
+    fail("interrupted");
 }
 
 void afsun_output::check() {
-    if (interrupted.load()) {
-        throw afsun_error("interrupted");
-    }
-    if (cancelled()) {
-        receive(2);
-        throw afsun_error("unsolicited reply");
-    }
+    do {
+        service();
+        if (!paused) {
+            return;
+        }
+        ready(wakeup(clock::time_point::max()));
+    } while (true);
 }
 
 void afsun_output::send_request(const json & request) {
-    check();
+    if (!failure.empty()) {
+        fail(failure);
+    }
+    if (interrupted.load()) {
+        fail("interrupted");
+    }
     std::string line = request.dump() + "\n";
     if (line.size() > max_line) {
-        throw afsun_error("request exceeds 2048 bytes");
+        fail("request exceeds 2048 bytes");
     }
     if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) != (ssize_t) line.size()) {
-        throw afsun_error("socket write failed");
+        fail("socket write failed");
     }
 }
 
@@ -117,45 +142,160 @@ static bool identifier(const std::string & s) {
         s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
 }
 
+static std::string string_field(const json & reply, const char * key) {
+    return reply.contains(key) && reply.at(key).is_string() ? reply.at(key).get<std::string>() : "";
+}
+
 static bool count_is(const json & reply, const char * key, size_t n) {
     return reply.contains(key) && reply.at(key).is_number_integer() && reply.at(key) == n;
 }
 
-json afsun_output::receive(int timeout) {
-    auto deadline = clock::now() + seconds(timeout);
-    size_t end;
-    while ((end = buffer.find('\n')) == std::string::npos) {
+bool afsun_output::read_frame(json & reply) {
+    auto end = buffer.find('\n');
+    if (end == std::string::npos) {
         if (buffer.size() >= max_line) {
-            throw afsun_error("oversized reply");
-        }
-        if (!ready(deadline)) {
-            throw afsun_error("reply timeout");
+            fail("oversized reply");
         }
         char bytes[max_line];
-        ssize_t n = recv(fd, bytes, max_line - buffer.size(), 0);
+        ssize_t n = recv(fd, bytes, max_line - buffer.size(), MSG_DONTWAIT);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (!buffer.empty() && clock::now() >= partial_deadline) {
+                fail("partial reply timeout");
+            }
+            return false;
+        }
         if (n <= 0) {
-            throw afsun_error("session disconnected");
+            fail("session disconnected");
+        }
+        if (buffer.empty()) {
+            partial_deadline = clock::now() + seconds(2);
         }
         buffer.append(bytes, n);
+        end = buffer.find('\n');
+        if (end == std::string::npos) {
+            if (buffer.size() >= max_line) {
+                fail("oversized reply");
+            }
+            return false;
+        }
     }
-
     if (buffer.find('\0') < end) {
-        throw afsun_error("invalid reply");
+        fail("invalid reply");
     }
-    auto reply = json::parse_no_throw(buffer.substr(0, end));
+    reply = json::parse_no_throw(buffer.substr(0, end));
     buffer.erase(0, end + 1);
+    partial_deadline = clock::now() + seconds(2);
     if (!reply.is_object() || !count_is(reply, "v", 1) || !reply.contains("ok")) {
-        throw afsun_error("invalid reply");
+        fail("invalid reply");
     }
+    // Open's initial invalid_request is inspected by authorize before fail().
+    return true;
+}
+
+bool afsun_output::control(const json & reply) {
     if (!(reply.at("ok") == true) || reply.contains("error")) {
-        auto error = reply.value("error", std::string());
-        throw afsun_error(identifier(error) ? error : "request denied");
+        auto error = string_field(reply, "error");
+        fail(identifier(error) ? error : "request denied");
     }
-    return reply;
+    if (reply.contains("event")) {
+        if (!negotiated || reply.size() != 4 || reply.at("event") != "session_state" ||
+                !reply.contains("state") || (reply.at("state") != "paused" && reply.at("state") != "running")) {
+            fail("invalid session state");
+        }
+        bool next = reply.at("state") == "paused";
+        if (paused && !next) {
+            completion_deadline = clock::now() + completion_budget;
+        }
+        paused = next;
+        return true;
+    }
+    if (reply.contains("capabilities") && !session.empty()) {
+        if (!negotiated || !probing || reply.contains("session") || reply.contains("accepted") ||
+                reply.contains("complete") || reply.contains("closed") ||
+                reply.at("capabilities") != std::vector<std::string>{"text"} ||
+                !reply.contains("features") || reply.at("features") != std::vector<std::string>{"pause_resume"} ||
+                !count_is(reply, "max_chars", max_chars) || !count_is(reply, "max_line_bytes", max_line) ||
+                !count_is(reply, "max_in_flight", 1) || !reply.contains("state") ||
+                reply.at("state") != (paused ? "paused" : "running")) {
+            fail("invalid liveness reply");
+        }
+        probing = false; // no delivery credit or completion deadline extension
+        return true;
+    }
+    return false;
+}
+
+void afsun_output::liveness() {
+    if (!failure.empty()) {
+        fail(failure);
+    }
+    if (interrupted.load()) {
+        fail("interrupted");
+    }
+    if (!negotiated) {
+        return;
+    }
+    auto now = clock::now();
+    if (probing && now >= probe_deadline) {
+        fail("liveness timeout");
+    }
+    if (!probing && now >= next_probe) {
+        send_request({{"v", 1}, {"op", "capabilities"}, {"session", session}});
+        probing = true;
+        next_probe = now + seconds(15);
+        probe_deadline = now + seconds(10);
+    }
+}
+
+// One reader, shared by synchronous waits and CPU worker 0's callback. The
+// producer is blocked inside llama_process while that callback runs.
+void afsun_output::service() {
+    liveness();
+    json reply;
+    while (read_frame(reply)) {
+        if (!control(reply)) {
+            fail("unsolicited reply");
+        }
+        liveness();
+    }
+}
+
+afsun_output::clock::time_point afsun_output::wakeup(clock::time_point deadline) const {
+    if (negotiated) {
+        deadline = std::min(deadline, probing ? probe_deadline : next_probe);
+    }
+    if (!buffer.empty()) {
+        deadline = std::min(deadline, partial_deadline);
+    }
+    return deadline;
+}
+
+json afsun_output::receive(int timeout, bool completion) {
+    auto deadline = clock::now() + seconds(timeout);
+    if (completion) {
+        completion_budget = seconds(timeout);
+        completion_deadline = deadline;
+    }
+    for (;;) {
+        liveness();
+        auto active_deadline = completion ? (paused ? clock::time_point::max() : completion_deadline) : deadline;
+        if (clock::now() >= active_deadline) {
+            fail("reply timeout");
+        }
+        json reply;
+        if (read_frame(reply)) {
+            if (control(reply)) {
+                continue;
+            }
+            return reply;
+        }
+        ready(wakeup(active_deadline));
+    }
 }
 
 void afsun_output::authorize(const std::string & device, const std::string & layout) {
-    json request = {{"v", 1}, {"op", "open"}, {"capability", "text"}};
+    json request = {{"v", 1}, {"op", "open"}, {"capability", "text"},
+                    {"features", std::vector<std::string>{"pause_resume"}}};
     if (!device.empty()) {
         request["device"] = device;
     }
@@ -163,43 +303,81 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
         request["layout"] = layout;
     }
     send_request(request);
-    auto pending = receive(5);
-    auto code = pending.value("pending", std::string());
+    json pending;
+    auto deadline = clock::now() + seconds(5);
+    while (!read_frame(pending)) {
+        if (!ready(wakeup(deadline)) || clock::now() >= deadline) {
+            fail("reply timeout");
+        }
+    }
+    // Only this exact first response permits a single fresh legacy connection.
+    // No pending approval, grant or text can have been observed or replayed.
+    if (pending == json({{"v", 1}, {"ok", false}, {"error", "invalid_request"}})) {
+        if (!buffer.empty()) {
+            fail("unexpected data after negotiation rejection");
+        }
+        close(fd);
+        fd = -1;
+        connect_socket();
+        request.erase("features");
+        fprintf(stderr, "Afsun rejected feature negotiation; requesting fresh legacy approval.\n");
+        send_request(request);
+        pending = receive(5);
+    } else if (control(pending)) {
+        fail("unexpected open reply");
+    }
+    auto code = string_field(pending, "pending");
     if (!identifier(code) || pending.size() != 3) {
-        throw afsun_error("invalid approval code");
+        fail("invalid approval code");
     }
     fprintf(stderr, "Compare device, layout and code in Afsun before approving: %s\n", code.c_str());
     auto grant = receive(65);
-    session = grant.value("session", std::string());
-    auto selected = grant.value("layout", std::string());
+    session = string_field(grant, "session");
+    auto selected = string_field(grant, "layout");
     if (!identifier(session) || !grant.contains("capabilities") ||
             !(grant.at("capabilities") == std::vector<std::string>{"text"}) ||
             !count_is(grant, "max_chars", max_chars) || !count_is(grant, "max_line_bytes", max_line) ||
             !count_is(grant, "max_in_flight", 1) || (selected != "us" && selected != "fa") ||
             (!layout.empty() && selected != layout)) {
-        throw afsun_error("unexpected text grant");
+        fail("unexpected text grant");
     }
+    if (grant.contains("features")) {
+        if (grant.at("features") != std::vector<std::string>{"pause_resume"} ||
+                !request.contains("features") || !grant.contains("state") || grant.at("state") != "running") {
+            fail("invalid pause/resume grant");
+        }
+        negotiated = true;
+        next_probe = clock::now() + seconds(15);
+    }
+    fprintf(stderr, "Afsun %s mode.\n", negotiated ? "pause/resume" : "legacy");
     fprintf(stderr, "Afsun authorized layout %s. Focus an empty editor within eight seconds.\n", selected.c_str());
 }
 
 void afsun_output::focus() {
-    if (!buffer.empty() || ready(clock::now() + seconds(8))) {
-        check();
-    }
+    auto deadline = clock::now() + seconds(8);
+    do {
+        service();
+        if (clock::now() >= deadline) {
+            break;
+        }
+        ready(wakeup(deadline));
+    } while (true);
+    check();
 }
 
 void afsun_output::write(const std::string & text) {
     if (session.empty()) {
-        throw afsun_error("missing text grant");
+        fail("missing text grant");
     }
     size_t pos = 0;
     while (pos < text.size()) {
+        check();
         size_t start = pos;
         size_t count = 0;
         while (pos < text.size() && count < max_chars) {
             size_t n = scalar_size(text, pos);
             if (!n) {
-                throw afsun_error("truncated response UTF-8");
+                fail("truncated response UTF-8");
             }
             pos += n;
             ++count;
@@ -207,20 +385,24 @@ void afsun_output::write(const std::string & text) {
         send_request({{"v", 1}, {"op", "text"}, {"session", session}, {"text", text.substr(start, pos - start)}});
         auto accepted = receive(5);
         if (accepted.size() != 3 || !count_is(accepted, "accepted", count)) {
-            throw afsun_error("invalid acceptance");
+            fail("invalid acceptance");
         }
-        auto complete = receive(7 * count + 10);
+        auto complete = receive(7 * count + 10, true);
         if (complete.size() != 3 || !count_is(complete, "complete", count)) {
-            throw afsun_error("invalid completion");
+            fail("invalid completion");
         }
     }
 }
 
 void afsun_output::finish() {
+    check();
     send_request({{"v", 1}, {"op", "close"}});
     auto reply = receive(2);
     if (reply.size() != 3 || !(reply.at("closed") == true)) {
-        throw afsun_error("invalid close acknowledgement");
+        fail("invalid close acknowledgement");
     }
     session.clear();
+    negotiated = false;
+    failure = "session closed";
+    shutdown(fd, SHUT_RDWR);
 }

@@ -69,27 +69,41 @@ struct endpoint {
         require(send(fd, data.data(), data.size(), MSG_NOSIGNAL) == (ssize_t) data.size());
     }
 
-    void start(bool overrides = false) {
+    void start(bool overrides = false, bool features = true, bool pending = true) {
         pollfd p{listener, POLLIN, 0};
         require(poll(&p, 1, 15000) == 1);
         fd = accept(listener, nullptr, nullptr);
         timeval timeout{20, 0};
         require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
         json expected = {{"v", 1}, {"op", "open"}, {"capability", "text"}};
+        if (features) {
+            expected["features"] = std::vector<std::string>{"pause_resume"};
+        }
         if (overrides) {
             expected["device"] = "mock";
             expected["layout"] = "fa";
         }
         require(read_request() == expected);
+        if (!pending) { return; }
         send_line("{\"v\":1,");
         send_line("\"ok\":true,\"pending\":\"manual\"}\n");
     }
 
-    void grant(bool fa = false) {
+    void grant(bool fa = false, bool negotiated = false, bool probe = false, bool paused = false) {
         json reply = {{"v", 1}, {"ok", true}, {"session", "token"}, {"layout", fa ? "fa" : "us"},
                       {"capabilities", std::vector<std::string>{"text"}}, {"max_chars", 64},
                       {"max_in_flight", 1}, {"max_line_bytes", 2048}};
+        if (negotiated) {
+            reply["features"] = std::vector<std::string>{"pause_resume"};
+            reply["state"] = paused ? "paused" : "running";
+        }
+        if (probe) { reply.erase("session"); }
         send_line(reply.dump() + "\n");
+    }
+
+    void state(bool paused) {
+        send_line(json({{"v", 1}, {"ok", true}, {"event", "session_state"},
+                        {"state", paused ? "paused" : "running"}}).dump() + "\n");
     }
 
     void ack(const char * key, size_t count) {
@@ -224,6 +238,183 @@ static void protocol() {
     }
 }
 
+// The server and producer synchronize at protocol frames and promises. No
+// scheduling sleeps are needed to force state at a producer boundary.
+static void negotiation() {
+    for (auto mode : {"fallback", "fallback_denied", "late_invalid", "denied"}) {
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        auto client = std::async(std::launch::async, [&]() -> std::string {
+            try {
+                afsun_output out(interrupted);
+                out.authorize("mock", "fa");
+                out.write("a");
+                out.finish();
+                return "success";
+            } catch (const afsun_error & e) { return e.what(); }
+        });
+        std::string test(mode);
+        bool fallback = test == "fallback" || test == "fallback_denied";
+        peer.start(true, true, test == "late_invalid");
+        peer.error(test == "denied" ? "denied" : "invalid_request");
+        if (fallback) {
+            close(peer.fd);
+            peer.fd = -1;
+            peer.start(true, false);
+            if (test == "fallback_denied") {
+                peer.error("invalid_request");
+            } else {
+                peer.grant(true);
+                require(peer.read_request().at("text") == "a");
+                peer.ack("accepted", 1);
+                peer.ack("complete", 1);
+                require(peer.read_request().at("op") == "close");
+                peer.finish();
+            }
+        }
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get() == (test == "fallback" ? "success" : test == "denied" ? "denied" : "invalid_request"));
+        pollfd p{peer.listener, POLLIN, 0};
+        require(poll(&p, 1, 0) == 0); // no further authorization attempts
+    }
+}
+
+static void pause_boundaries() {
+    for (auto mode : {"resume", "revoke", "interrupt", "disconnect", "cancel", "malformed", "partial"}) {
+        printf("pause boundary %s\n", mode);
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        std::atomic<int> generated{0};
+        std::promise<void> enter, observed, proceed;
+        auto enter_future = enter.get_future();
+        auto proceed_future = proceed.get_future();
+        auto client = std::async(std::launch::async, [&]() -> std::string {
+            afsun_output out(interrupted);
+            try {
+                out.authorize("", "");
+                enter_future.get();
+                // Model callback must observe pause without aborting the current
+                // operation. A safe boundary then blocks before any new work.
+                require(!out.cancelled());
+                observed.set_value();
+                proceed_future.get();
+                for (int i = 0; i < 3; ++i) {
+                    out.check();
+                    ++generated;
+                    out.write(std::string(65, char('a' + i)));
+                }
+                out.finish();
+                return "success";
+            } catch (const afsun_error & e) {
+                std::string error = e.what();
+                // A caught terminal error cannot revive this object.
+                interrupted.store(false);
+                try { out.write("MUST NOT SEND"); require(false); } catch (const afsun_error &) {}
+                return error;
+            }
+        });
+        peer.start();
+        peer.grant(false, true);
+        peer.state(true);
+        enter.set_value();
+        require(observed.get_future().wait_for(seconds(3)) == std::future_status::ready);
+        require(generated == 0);
+        proceed.set_value();
+        std::string test(mode);
+        if (test == "resume") {
+            peer.state(false);
+            std::string received;
+            for (int i = 0; i < 3; ++i) {
+                auto first = peer.read_request();
+                require(first.at("text") == std::string(64, char('a' + i)));
+                received += first.at("text").get<std::string>();
+                peer.state(true); // before acceptance, while waiting for completion
+                peer.ack("accepted", 64);
+                peer.state(false);
+                // Complete and pause in one write: next chunk cannot pass check.
+                peer.send_line("{\"v\":1,\"ok\":true,\"complete\":64}\n"
+                               "{\"v\":1,\"ok\":true,\"event\":\"session_state\",\"state\":\"paused\"}\n");
+                peer.state(false);
+                auto last = peer.read_request();
+                require(last.at("text") == std::string(1, char('a' + i)));
+                received += last.at("text").get<std::string>();
+                peer.ack("accepted", 1);
+                peer.ack("complete", 1);
+            }
+            require(received == std::string(65, 'a') + std::string(65, 'b') + std::string(65, 'c'));
+            require(peer.read_request().at("op") == "close");
+            peer.finish();
+        } else if (test == "interrupt") {
+            interrupted.store(true);
+        } else if (test == "disconnect") {
+            shutdown(peer.fd, SHUT_RDWR);
+        } else if (test == "cancel") {
+            peer.finish();
+        } else if (test == "partial") {
+            peer.send_line("{");
+        } else if (test == "malformed") {
+            peer.send_line("{\"v\":1,\"ok\":true,\"event\":\"session_state\",\"state\":\"bogus\"}\n");
+        } else {
+            // Queued resume must never revive a revoked session.
+            peer.send_line("{\"v\":1,\"ok\":false,\"error\":\"authorization_revoked\"}\n"
+                           "{\"v\":1,\"ok\":true,\"event\":\"session_state\",\"state\":\"running\"}\n");
+        }
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        auto result = client.get();
+        require((result == "success") == (test == "resume"));
+        require(generated == (test == "resume" ? 3 : 0));
+        char byte;
+        require(recv(peer.fd, &byte, 1, 0) == 0); // no post-termination text
+    }
+}
+
+static void pause_deadlines() {
+    // Real contract intervals: acceptance 5 s; one-scalar completion 17 s;
+    // capabilities every 15 s, with a 10 s response deadline even while paused.
+    for (auto mode : {"extended", "lost_liveness", "active_timeout", "missing_accept"}) {
+        printf("pause deadlines %s\n", mode);
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        std::string test(mode);
+        auto client = std::async(std::launch::async, [&]() -> std::string {
+            try {
+                afsun_output out(interrupted);
+                out.authorize("", "");
+                out.write("x");
+                out.write("y");
+                out.finish();
+                return "success";
+            } catch (const afsun_error & e) { return e.what(); }
+        });
+        peer.start();
+        peer.grant(false, true);
+        require(peer.read_request().at("text") == "x");
+        if (test != "missing_accept") { peer.ack("accepted", 1); }
+        bool paused = test != "active_timeout";
+        if (paused) { peer.state(true); }
+        auto started = steady_clock::now();
+        if (test != "missing_accept") {
+            require(peer.read_request().at("op") == "capabilities");
+            if (test != "lost_liveness") { peer.grant(false, true, true, paused); }
+        }
+        if (test == "extended") {
+            require(peer.read_request().at("op") == "capabilities");
+            require(steady_clock::now() - started > seconds(17));
+            peer.grant(false, true, true, true);
+            peer.state(false);
+            peer.ack("complete", 1);
+            require(peer.read_request().at("text") == "y");
+            peer.ack("accepted", 1);
+            peer.ack("complete", 1);
+            require(peer.read_request().at("op") == "close");
+            peer.finish();
+        }
+        require(client.wait_for(seconds(12)) == std::future_status::ready);
+        require(client.get() == (test == "extended" ? "success" :
+                                test == "lost_liveness" ? "liveness timeout" : "reply timeout"));
+    }
+}
+
 static long ticks(pid_t pid, bool producer = false) {
     auto id = std::to_string(pid);
     std::ifstream stat("/proc/" + id + (producer ? "/task/" + id : "") + "/stat");
@@ -237,10 +428,11 @@ static long ticks(pid_t pid, bool producer = false) {
 }
 
 // Optional integration test with a local GGUF and a private runtime.
-static void integration(const char * cli, const char * model, std::string mode) {
+static std::string integration(const char * cli, const char * model, std::string mode) {
+    std::string received;
     endpoint peer;
     std::string prompt = "Write a story about a green boat.";
-    if (mode == "inference") {
+    if (mode == "inference" || mode == "prefill_baseline" || mode == "pause_prefill") {
         for (int i = 0; i < 700; ++i) {
             prompt += " word";
         }
@@ -275,8 +467,8 @@ static void integration(const char * cli, const char * model, std::string mode) 
         event = steady_clock::now();
         require(kill(pid, SIGINT) == 0);
     } else {
-        long initial = ticks(pid);
-        peer.grant(mode == "persian");
+        long initial = ticks(pid, mode == "pause_prefill");
+        peer.grant(mode == "persian", mode == "pause" || mode == "pause_SIGINT" || mode == "pause_revoke" || mode == "pause_prefill");
         if (mode == "inference") {
             while (ticks(pid) < initial + 3 && steady_clock::now() - event < seconds(15)) {
                 std::this_thread::sleep_for(milliseconds(5));
@@ -290,9 +482,25 @@ static void integration(const char * cli, const char * model, std::string mode) 
             event = steady_clock::now();
             peer.error("authorization_revoked");
         } else {
+            if (mode == "pause_prefill") {
+                while (ticks(pid, true) < initial + 3 && steady_clock::now() - event < seconds(15)) {
+                    std::this_thread::sleep_for(milliseconds(5));
+                }
+                require(ticks(pid, true) >= initial + 3);
+                peer.state(true);
+                // The callback services the pause during decode; completion of
+                // at most the current decode leaves the producer blocked.
+                require(peer.read_request().at("op") == "capabilities");
+                peer.grant(false, true, true, true);
+                auto before = ticks(pid, true);
+                pollfd p{peer.fd, POLLIN, 0};
+                require(poll(&p, 1, 2000) == 0);
+                printf("prefill paused generation-thread CPU ticks / 2 s: %ld\n", ticks(pid, true) - before);
+                require(ticks(pid, true) - before <= 1);
+                peer.state(false);
+            }
             size_t chunks = 0;
             size_t bytes = 0;
-            std::string received;
             steady_clock::time_point first;
             for (;;) {
                 auto request = peer.read_request();
@@ -338,7 +546,34 @@ static void integration(const char * cli, const char * model, std::string mode) 
                         break;
                     }
                 }
-                peer.ack("complete", count);
+                if ((mode == "pause" && (chunks == 1 || chunks == 3)) ||
+                        ((mode == "pause_SIGINT" || mode == "pause_revoke") && chunks == 1)) {
+                    peer.send_line(json({{"v", 1}, {"ok", true}, {"complete", count}}).dump() + "\n" +
+                                   "{\"v\":1,\"ok\":true,\"event\":\"session_state\",\"state\":\"paused\"}\n");
+                    // Completion has released backpressure, so this measures
+                    // the generation boundary's pause, not an ACK wait.
+                    require(peer.read_request().at("op") == "capabilities");
+                    peer.grant(false, true, true, true);
+                    long before = ticks(pid, true);
+                    pollfd p{peer.fd, POLLIN, 0};
+                    require(poll(&p, 1, 2000) == 0);
+                    long used = ticks(pid, true) - before;
+                    printf("paused generation-thread CPU ticks / 2 s: %ld\n", used);
+                    require(used <= 1); // procfs resolution, allow one scheduling tick
+                    if (mode == "pause_SIGINT") {
+                        event = steady_clock::now();
+                        require(kill(pid, SIGINT) == 0);
+                        break;
+                    }
+                    if (mode == "pause_revoke") {
+                        event = steady_clock::now();
+                        peer.error("authorization_revoked");
+                        break;
+                    }
+                    peer.state(false);
+                } else {
+                    peer.ack("complete", count);
+                }
             }
         }
     }
@@ -353,7 +588,8 @@ static void integration(const char * cli, const char * model, std::string mode) 
     while (fgets(line, sizeof(line), diagnostic)) {
         errors += line;
     }
-    bool success = mode == "success" || mode == "persian";
+    bool success = mode == "success" || mode == "persian" || mode == "pause" ||
+                   mode == "prefill_baseline" || mode == "pause_prefill";
     require(WIFEXITED(status) && WEXITSTATUS(status) == (success ? 0 : 1));
     require(errors.find("manual") != std::string::npos);
     if (mode == "inference" || mode == "idle") {
@@ -366,17 +602,26 @@ static void integration(const char * cli, const char * model, std::string mode) 
     require(fgetc(terminal) == EOF);
     fclose(terminal);
     fclose(diagnostic);
+    return received;
 }
 
 int main(int argc, char ** argv) try {
     setbuf(stdout, nullptr);
-    alarm(150);
+    alarm(240);
     if (argc == 1) {
         arguments();
         protocol();
+        negotiation();
+        pause_boundaries();
+        pause_deadlines();
     } else {
         require(argc == 3);
-        for (auto mode : {"persian", "success", "override", "SIGINT", "idle", "inference", "stream", "SIGTERM"}) {
+        auto baseline = integration(argv[1], argv[2], "success");
+        require(integration(argv[1], argv[2], "pause") == baseline);
+        auto prefill = integration(argv[1], argv[2], "prefill_baseline");
+        require(integration(argv[1], argv[2], "pause_prefill") == prefill);
+        for (auto mode : {"persian", "override", "SIGINT", "idle", "inference", "stream", "SIGTERM",
+                          "pause_SIGINT", "pause_revoke"}) {
             integration(argv[1], argv[2], mode);
         }
     }
