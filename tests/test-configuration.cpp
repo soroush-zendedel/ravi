@@ -112,6 +112,17 @@ int main() {
     assert(loaded.selected_profile == "writing");
     assert(loaded.profiles.at("writing").settings == writing_settings);
 
+    auto edited = loaded;
+    auto replacement = writing_settings;
+    replacement.erase("--output");
+    assert(ravi_configuration_edit_profile(edited, "writing", replacement, error));
+    assert(!edited.profiles.at("writing").settings.count("--output"));
+    assert(loaded.profiles.at("writing").settings.count("--output")); // edit starts from an explicit replacement snapshot
+    auto rejected_edit = edited;
+    const auto before_rejected_edit = rejected_edit.profiles.at("writing").settings;
+    assert(!ravi_configuration_edit_profile(rejected_edit, "writing", {{"--poll", "101"}}, error));
+    assert(rejected_edit.profiles.at("writing").settings == before_rejected_edit);
+
     common_params applied;
     assert(ravi_configuration_apply_profile(loaded, "writing", applied, LLAMA_EXAMPLE_CLI, error));
     assert(applied.model.path == (model_dir / "main.gguf").string());

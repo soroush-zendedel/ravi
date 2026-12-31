@@ -20,6 +20,11 @@ build/local/bin/llama-server -m model.gguf --host 127.0.0.1 --port 8080
 
 Use a local model. Ravi does not download model weights during configuration or build. For dependencies and the minimal runtime archive, see [Build Ravi](docs/build.md).
 
+Running `ravi` in an interactive terminal opens the keyboard-driven TUI.
+Use Up/Down or Tab, Enter, Escape, and Ctrl+C to navigate. `ravi tui` opens it
+explicitly; redirected and parameterized invocations keep the CLI behavior.
+See the [configuration and TUI guide](docs/stage25/configuration-manager.md).
+
 Ravi can discover local GGUF files and save reusable inference profiles. For
 example, use `ravi models add-dir ~/models`, then
 `ravi profiles create writing -m ~/models/model.gguf -t 4`, and run
