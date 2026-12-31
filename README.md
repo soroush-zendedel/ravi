@@ -20,6 +20,15 @@ build/local/bin/llama-server -m model.gguf --host 127.0.0.1 --port 8080
 
 Use a local model. Ravi does not download model weights during configuration or build. For dependencies and the minimal runtime archive, see [Build Ravi](docs/build.md).
 
+Ravi can discover local GGUF files and save reusable inference profiles. For
+example, use `ravi models add-dir ~/models`, then
+`ravi profiles create writing -m ~/models/model.gguf -t 4`, and run
+`ravi --profile writing --offline`. Profile settings are overridden by
+explicit CLI arguments and supported environment variables. Profiles are
+opt-in, so older CLI invocations keep their existing output behavior. See the
+[configuration manager guide](docs/stage25/configuration-manager.md) for
+commands, storage, and compute-policy requirements.
+
 Ravi consumes prepared GGUF models. Conversion, quantization, adapter export, and other model preparation use external tools and are outside Ravi. See [model inputs](docs/models.md).
 
 ## Afsun output

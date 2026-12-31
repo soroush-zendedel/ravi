@@ -535,6 +535,7 @@ struct common_params {
 
     common_compute_settings compute;
     bool show_compute_config = false;
+    std::string profile_name;
 
     ggml_backend_sched_eval_callback cb_eval = nullptr;
     void * cb_eval_user_data                 = nullptr;

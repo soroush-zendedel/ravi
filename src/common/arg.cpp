@@ -3,6 +3,7 @@
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
+#include "configuration.h"
 #include "download.h"
 #include "http.h"
 #include "json-schema-to-grammar.h"
@@ -805,6 +806,42 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    std::string selected_profile;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg.rfind("--", 0) == 0) {
+            std::replace(arg.begin(), arg.end(), '_', '-');
+        }
+        const auto it = arg_to_options.find(arg);
+        if (it == arg_to_options.end()) {
+            continue;
+        }
+        const common_arg & option = *it->second.first;
+        if (arg == "--profile") {
+            if (i + 1 >= argc) {
+                throw std::invalid_argument("--profile requires a profile name");
+            }
+            selected_profile = argv[++i];
+            if (selected_profile.empty()) {
+                throw std::invalid_argument("--profile requires a non-empty profile name");
+            }
+        } else if (option.value_hint != nullptr) {
+            ++i;
+            if (option.value_hint_2 != nullptr) {
+                ++i;
+            }
+        }
+    }
+    if (!selected_profile.empty()) {
+        const auto config_path = ravi_configuration_path();
+        const auto config = ravi_configuration_load(config_path);
+        std::string error;
+        if (!ravi_configuration_apply_profile(config, selected_profile, params, ctx_arg.ex, error)) {
+            throw std::invalid_argument(error);
+        }
+        params.profile_name = selected_profile;
+    }
+
     // handle environment variables
     for (auto & opt : ctx_arg.options) {
         std::string value;
@@ -1275,6 +1312,56 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
     return true;
 }
 
+bool common_params_apply_profile_settings(common_params & params, const std::map<std::string, std::string> & settings,
+                                          llama_example ex, std::string & error) {
+    static const std::set<std::string> allowed = {
+        "--model", "--mmproj", "--output", "--output-file", "--compute-policy",
+        "--threads", "--threads-batch", "--cpu-mask", "--cpu-range", "--cpu-strict", "--prio", "--poll",
+        "--cpu-mask-batch", "--cpu-range-batch", "--cpu-strict-batch", "--prio-batch", "--poll-batch",
+        "--ctx-size", "--batch-size", "--ubatch-size", "--predict", "--n-predict", "--seed", "--temp", "--top-k",
+        "--top-p", "--min-p", "--typical-p", "--repeat-last-n", "--repeat-penalty",
+        "--presence-penalty", "--frequency-penalty", "--afsun-device", "--afsun-layout",
+    };
+    common_params defaults;
+    auto ctx = common_params_parser_init(defaults, ex);
+    for (const auto & [name, value] : settings) {
+        if (!allowed.count(name)) {
+            error = string_format("profile setting '%s' is not allowed", name.c_str());
+            return false;
+        }
+        const common_arg * selected = nullptr;
+        for (const auto & option : ctx.options) {
+            if (std::find(option.args.begin(), option.args.end(), name) != option.args.end()) {
+                selected = &option;
+                break;
+            }
+        }
+        if (!selected || selected->value_hint_2 || selected->handler_void || selected->handler_bool) {
+            error = string_format("profile setting '%s' is unavailable for this command", name.c_str());
+            return false;
+        }
+        try {
+            if (selected->handler_string) {
+                selected->handler_string(params, value);
+            } else if (selected->handler_int) {
+                size_t used = 0;
+                const int parsed = std::stoi(value, &used);
+                if (used != value.size()) {
+                    throw std::invalid_argument("expected an integer");
+                }
+                selected->handler_int(params, parsed);
+            } else {
+                error = string_format("profile setting '%s' has no supported value handler", name.c_str());
+                return false;
+            }
+        } catch (const std::exception & e) {
+            error = string_format("invalid profile setting '%s': %s", name.c_str(), e.what());
+            return false;
+        }
+    }
+    return true;
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     auto ctx_arg = common_params_parser_init(params, ex, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
@@ -1528,6 +1615,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "show requested compute settings and verified process affinity, then exit",
         [](common_params & params) {
             params.show_compute_config = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--profile"}, "NAME",
+        "apply a saved Ravi profile before environment and explicit CLI settings",
+        [](common_params & params, const std::string & value) {
+            params.profile_name = value;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -3182,6 +3276,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-o", "--output-file"}, "FNAME", "write the chat transcript to a file",
         [](common_params & params, const std::string & value) {
             params.out_file = value;
+            params.output_afsun = false;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -3189,8 +3284,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             if (value == "afsun") {
                 params.output_afsun = true;
+                params.out_file.clear();
             } else {
                 params.out_file = value;
+                params.output_afsun = false;
             }
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
