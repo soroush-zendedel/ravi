@@ -20,6 +20,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -51,6 +52,7 @@
 #include <io.h>
 #else
 #include <sys/ioctl.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -306,15 +308,79 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 //
 
 
+bool common_compute_backend_uses_openmp() {
+#ifdef RAVI_GGML_OPENMP
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool common_compute_settings_set_policy(common_compute_settings & settings, const std::string & value, std::string & error) {
+    if (value == "performance") {
+        settings.policy = common_compute_policy::performance;
+        return true;
+    }
+    if (value == "human") {
+        settings.policy = common_compute_policy::human;
+        return true;
+    }
+    error = string_format("unknown compute policy '%s' (expected performance or human)", value.c_str());
+    return false;
+}
+
+bool common_compute_settings_set_poll(common_compute_settings & settings, bool prefill, uint32_t value, std::string & error) {
+    const uint32_t maximum = prefill ? 1 : 100;
+    if (value > maximum) {
+        error = string_format("%s polling level must be between 0 and %u", prefill ? "prefill" : "decode", maximum);
+        return false;
+    }
+    auto & cpu = prefill ? settings.prefill : settings.decode;
+    cpu.poll = value;
+    cpu.poll_set = true;
+    return true;
+}
+
+bool common_compute_settings_apply_policy(common_compute_settings & settings, bool openmp_backend, std::string & error) {
+    if (settings.policy == common_compute_policy::human) {
+        if (openmp_backend) {
+            error = "--compute-policy human requires a non-OpenMP GGML build; configure with -DGGML_OPENMP=OFF (for example: cmake --preset ravi-human)";
+            return false;
+        }
+        if (!settings.decode.poll_set) {
+            settings.decode.poll = 0;
+        }
+        if (!settings.prefill.poll_set) {
+            settings.prefill.poll = 0;
+        }
+    }
+    return true;
+}
+
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model) {
     int32_t n_set = 0;
 
     if (cpuparams.n_threads < 0) {
-        // Assuming everything about cpuparams is invalid
         if (role_model != nullptr) {
-            cpuparams = *role_model;
+            cpuparams.n_threads = role_model->n_threads;
         } else {
             cpuparams.n_threads = common_cpu_get_num_math();
+        }
+    }
+
+    if (role_model != nullptr) {
+        if (!cpuparams.mask_valid) {
+            std::memcpy(cpuparams.cpumask, role_model->cpumask, sizeof(cpuparams.cpumask));
+            cpuparams.mask_valid = role_model->mask_valid;
+        }
+        if (!cpuparams.priority_set) {
+            cpuparams.priority = role_model->priority;
+        }
+        if (!cpuparams.strict_cpu_set) {
+            cpuparams.strict_cpu = role_model->strict_cpu;
+        }
+        if (!cpuparams.poll_set) {
+            cpuparams.poll = role_model->poll;
         }
     }
 
@@ -442,9 +508,9 @@ void common_params_print_info(const common_params & params, bool print_devices) 
 std::string common_params_get_system_info(const common_params & params) {
     std::ostringstream os;
 
-    os << "system_info: n_threads = " << params.cpuparams.n_threads;
-    if (params.cpuparams_batch.n_threads != -1) {
-        os << " (n_threads_batch = " << params.cpuparams_batch.n_threads << ")";
+    os << "system_info: n_threads = " << params.compute.decode.n_threads;
+    if (params.compute.prefill.n_threads != -1) {
+        os << " (n_threads_batch = " << params.compute.prefill.n_threads << ")";
     }
 #if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__) // windows 7 and later
     // TODO: windows + arm64 + mingw64
@@ -1400,7 +1466,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->context.reset(lctx);
 
-    set_process_priority(params.cpuparams.priority);
+    set_process_priority(params.compute.decode.priority);
 
     pimpl->threadpools.init(lctx, params);
 }
@@ -1754,9 +1820,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
-    cparams.n_threads         = params.cpuparams.n_threads;
-    cparams.n_threads_batch   = params.cpuparams_batch.n_threads == -1 ?
-                                params.cpuparams.n_threads : params.cpuparams_batch.n_threads;
+    cparams.n_threads         = params.compute.decode.n_threads;
+    cparams.n_threads_batch   = params.compute.prefill.n_threads == -1 ?
+                                params.compute.decode.n_threads : params.compute.prefill.n_threads;
     cparams.embeddings        = params.embedding;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.rope_freq_base    = params.rope_freq_base;
@@ -1806,6 +1872,82 @@ struct ggml_threadpool_params ggml_threadpool_params_from_cpu_params(const commo
     return tpp;
 }
 
+static std::string common_compute_format_mask(const common_cpu_params & params) {
+    if (!params.mask_valid) {
+        return "any CPU in the process affinity";
+    }
+    std::ostringstream out;
+    bool first = true;
+    for (int32_t cpu = 0; cpu < GGML_MAX_N_THREADS; ++cpu) {
+        if (!params.cpumask[cpu]) {
+            continue;
+        }
+        if (!first) {
+            out << ',';
+        }
+        out << cpu;
+        first = false;
+    }
+    return first ? "empty" : out.str();
+}
+
+std::string common_compute_settings_format(const common_compute_settings & settings) {
+    const auto & decode = settings.decode;
+    const auto & prefill = settings.prefill;
+    const auto decode_pool = ggml_threadpool_params_from_cpu_params(decode);
+    const auto prefill_pool = ggml_threadpool_params_from_cpu_params(prefill);
+    const bool shared_pool = ggml_threadpool_params_match(&decode_pool, &prefill_pool);
+
+    std::ostringstream out;
+    out << "Compute policy: " << (settings.policy == common_compute_policy::human ? "human" : "performance") << '\n';
+    out << "Compiled CPU backend: " << (common_compute_backend_uses_openmp() ? "OpenMP" : "GGML persistent workers") << '\n';
+    out << "Prefill threads: " << prefill.n_threads << '\n';
+    out << "Decode threads: " << decode.n_threads << '\n';
+    out << "Requested prefill CPU affinity: " << common_compute_format_mask(prefill)
+        << " (strict=" << (prefill.strict_cpu ? "yes" : "no") << ")\n";
+    out << "Requested decode CPU affinity: " << common_compute_format_mask(decode)
+        << " (strict=" << (decode.strict_cpu ? "yes" : "no") << ")\n";
+
+#if defined(__linux__)
+    cpu_set_t effective;
+    CPU_ZERO(&effective);
+    if (sched_getaffinity(0, sizeof(effective), &effective) == 0) {
+        out << "Effective process affinity at report time: ";
+        bool first = true;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &effective)) {
+                continue;
+            }
+            if (!first) {
+                out << ',';
+            }
+            out << cpu;
+            first = false;
+        }
+        if (first) {
+            out << "none";
+        }
+    } else {
+        out << "Effective process affinity at report time: unavailable";
+    }
+#else
+    out << "Effective process affinity at report time: unavailable";
+#endif
+    out << " (kernel scheduled; not exclusive)\n";
+
+    if (common_compute_backend_uses_openmp()) {
+        const char * wait_policy = std::getenv("OMP_WAIT_POLICY");
+        out << "Wait behavior: OpenMP runtime (OMP_WAIT_POLICY=" << (wait_policy ? wait_policy : "unset/runtime default")
+            << "; requested prefill poll=" << prefill.poll << ", decode poll=" << decode.poll
+            << "; GGML poll levels do not control OpenMP graph waits)\n";
+    } else {
+        out << "Wait behavior: prefill poll=" << prefill.poll << ", decode poll=" << decode.poll
+            << " (0 blocks before work; positive values poll first)\n";
+    }
+    out << "Prefill/decode worker pool: " << (shared_pool ? "shared" : "separate") << '\n';
+    return out.str();
+}
+
 common_threadpools::~common_threadpools() {
     if (!free_fn) {
         return;
@@ -1818,7 +1960,7 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     GGML_ASSERT(!threadpool);
     GGML_ASSERT(!threadpool_batch);
 
-    COM_INF("llama threadpool init, n_threads = %d\n", (int) params.cpuparams.n_threads);
+    COM_INF("llama threadpool init, n_threads = %d\n", (int) params.compute.decode.n_threads);
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -1830,9 +1972,9 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
 
     struct ggml_threadpool_params tpp_batch =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams_batch);
+            ggml_threadpool_params_from_cpu_params(params.compute.prefill);
     struct ggml_threadpool_params tpp =
-            ggml_threadpool_params_from_cpu_params(params.cpuparams);
+            ggml_threadpool_params_from_cpu_params(params.compute.decode);
 
     // each pool needs to match the respective n_threads exactly
     // see: https://github.com/ggml-org/llama.cpp/pull/27138#issuecomment-5332307332

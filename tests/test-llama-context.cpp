@@ -388,7 +388,7 @@ int main(int argc, char ** argv) {
 
     // run the full suite for a single model
     if (models_dir.empty()) {
-        const int32_t n_threads = params.cpuparams.n_threads;
+        const int32_t n_threads = params.compute.decode.n_threads;
         LOG("threads: %d\n", n_threads);
 
         const model_result res = run_model(params.model.path, params, cases, logs_dir,
@@ -435,8 +435,8 @@ int main(int argc, char ** argv) {
     const int32_t n_threads = std::max<int32_t>(1, n_hw_2 / n_pool);
 
     // every context of the sweep runs on its share of the cores
-    params.cpuparams.n_threads       = n_threads;
-    params.cpuparams_batch.n_threads = n_threads;
+    params.compute.decode.n_threads       = n_threads;
+    params.compute.prefill.n_threads = n_threads;
 
     // a column is as wide as its case name, but never narrower than the widest verdict
     const size_t verdict_width = std::max({ test_status_width(test_status::PASS),

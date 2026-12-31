@@ -904,11 +904,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
-    postprocess_cpu_params(params.cpuparams,       nullptr);
-    postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
+    std::string compute_error;
+    if (!common_compute_settings_apply_policy(params.compute, common_compute_backend_uses_openmp(), compute_error)) {
+        throw std::invalid_argument(compute_error);
+    }
 
-    postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.cpuparams);
-    postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.cpuparams_batch);
+    postprocess_cpu_params(params.compute.decode,       nullptr);
+    postprocess_cpu_params(params.compute.prefill, &params.compute.decode);
+
+    postprocess_cpu_params(params.speculative.draft.cpuparams,       &params.compute.decode);
+    postprocess_cpu_params(params.speculative.draft.cpuparams_batch, &params.compute.prefill);
 
     // default the mmproj device to the global device selection if not set explicitly with -mmdev
     if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
@@ -930,7 +935,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // download calls common_params_handle_models() itself and prints the paths
         ctx_arg.ex == LLAMA_EXAMPLE_DOWNLOAD ||
         // export_graph_ops loads only metadata
-        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS;
+        ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS || params.show_compute_config;
 
     if (!skip_model_download) {
         // handle model and download
@@ -1500,21 +1505,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP}));
     add_opt(common_arg(
         {"-t", "--threads"}, "N",
-        string_format("number of CPU threads to use during generation (default: %d)", params.cpuparams.n_threads),
+        string_format("number of CPU threads to use during generation (default: %d)", params.compute.decode.n_threads),
         [](common_params & params, int value) {
-            params.cpuparams.n_threads = value;
-            if (params.cpuparams.n_threads <= 0) {
-                params.cpuparams.n_threads = std::thread::hardware_concurrency();
+            params.compute.decode.n_threads = value;
+            if (params.compute.decode.n_threads <= 0) {
+                params.compute.decode.n_threads = std::thread::hardware_concurrency();
             }
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
+        {"--compute-policy"}, "performance|human",
+        "CPU compute behavior (default: performance; human requires a non-OpenMP build)",
+        [](common_params & params, const std::string & value) {
+            std::string error;
+            if (!common_compute_settings_set_policy(params.compute, value, error)) {
+                throw std::invalid_argument(error);
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--show-compute-config"},
+        "show requested compute settings and verified process affinity, then exit",
+        [](common_params & params) {
+            params.show_compute_config = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"-tb", "--threads-batch"}, "N",
         "number of threads to use during batch and prompt processing (default: same as --threads)",
         [](common_params & params, int value) {
-            params.cpuparams_batch.n_threads = value;
-            if (params.cpuparams_batch.n_threads <= 0) {
-                params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
+            params.compute.prefill.n_threads = value;
+            if (params.compute.prefill.n_threads <= 0) {
+                params.compute.prefill.n_threads = std::thread::hardware_concurrency();
             }
         }
     ));
@@ -1522,8 +1544,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-C", "--cpu-mask"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range (default: \"\")",
         [](common_params & params, const std::string & mask) {
-            params.cpuparams.mask_valid = true;
-            if (!parse_cpu_mask(mask, params.cpuparams.cpumask)) {
+            params.compute.decode.mask_valid = true;
+            if (!parse_cpu_mask(mask, params.compute.decode.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
             }
         }
@@ -1532,42 +1554,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Cr", "--cpu-range"}, "lo-hi",
         "range of CPUs for affinity. Complements --cpu-mask",
         [](common_params & params, const std::string & range) {
-            params.cpuparams.mask_valid = true;
-            if (!parse_cpu_range(range, params.cpuparams.cpumask)) {
+            params.compute.decode.mask_valid = true;
+            if (!parse_cpu_range(range, params.compute.decode.cpumask)) {
                 throw std::invalid_argument("invalid range");
             }
         }
     ));
     add_opt(common_arg(
         {"--cpu-strict"}, "<0|1>",
-        string_format("use strict CPU placement (default: %u)\n", (unsigned) params.cpuparams.strict_cpu),
+        string_format("use strict CPU placement (default: %u)\n", (unsigned) params.compute.decode.strict_cpu),
         [](common_params & params, const std::string & value) {
-            params.cpuparams.strict_cpu = std::stoul(value);
+            params.compute.decode.strict_cpu = std::stoul(value);
+            params.compute.decode.strict_cpu_set = true;
         }
     ));
     add_opt(common_arg(
         {"--prio"}, "N",
-        string_format("set process/thread priority : low(-1), normal(0), medium(1), high(2), realtime(3) (default: %d)\n", params.cpuparams.priority),
+        string_format("set process/thread priority : low(-1), normal(0), medium(1), high(2), realtime(3) (default: %d)\n", params.compute.decode.priority),
         [](common_params & params, int prio) {
             if (prio < GGML_SCHED_PRIO_LOW || prio > GGML_SCHED_PRIO_REALTIME) {
                 throw std::invalid_argument("invalid value");
             }
-            params.cpuparams.priority = (enum ggml_sched_priority) prio;
+            params.compute.decode.priority = (enum ggml_sched_priority) prio;
+            params.compute.decode.priority_set = true;
         }
     ));
     add_opt(common_arg(
         {"--poll"}, "<0...100>",
-        string_format("use polling level to wait for work (0 - no polling, default: %u)\n", (unsigned) params.cpuparams.poll),
+        string_format("use polling level to wait for work (0 - no polling, default: %u)\n", (unsigned) params.compute.decode.poll),
         [](common_params & params, const std::string & value) {
-            params.cpuparams.poll = std::stoul(value);
+            const auto level = std::stoul(value);
+            if (level > 100) {
+                throw std::invalid_argument("decode polling level must be between 0 and 100");
+            }
+            std::string error;
+            if (!common_compute_settings_set_poll(params.compute, false, level, error)) {
+                throw std::invalid_argument(error);
+            }
         }
     ));
     add_opt(common_arg(
         {"-Cb", "--cpu-mask-batch"}, "M",
         "CPU affinity mask: arbitrarily long hex. Complements cpu-range-batch (default: same as --cpu-mask)",
         [](common_params & params, const std::string & mask) {
-            params.cpuparams_batch.mask_valid = true;
-            if (!parse_cpu_mask(mask, params.cpuparams_batch.cpumask)) {
+            params.compute.prefill.mask_valid = true;
+            if (!parse_cpu_mask(mask, params.compute.prefill.cpumask)) {
                 throw std::invalid_argument("invalid cpumask");
             }
         }
@@ -1576,8 +1607,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-Crb", "--cpu-range-batch"}, "lo-hi",
         "ranges of CPUs for affinity. Complements --cpu-mask-batch",
         [](common_params & params, const std::string & range) {
-            params.cpuparams_batch.mask_valid = true;
-            if (!parse_cpu_range(range, params.cpuparams_batch.cpumask)) {
+            params.compute.prefill.mask_valid = true;
+            if (!parse_cpu_range(range, params.compute.prefill.cpumask)) {
                 throw std::invalid_argument("invalid range");
             }
         }
@@ -1586,24 +1617,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cpu-strict-batch"}, "<0|1>",
         "use strict CPU placement (default: same as --cpu-strict)",
         [](common_params & params, int value) {
-            params.cpuparams_batch.strict_cpu = value;
+            params.compute.prefill.strict_cpu = value;
+            params.compute.prefill.strict_cpu_set = true;
         }
     ));
     add_opt(common_arg(
         {"--prio-batch"}, "N",
-        string_format("set process/thread priority : 0-normal, 1-medium, 2-high, 3-realtime (default: %d)\n", params.cpuparams_batch.priority),
+        string_format("set process/thread priority : 0-normal, 1-medium, 2-high, 3-realtime (default: %d)\n", params.compute.prefill.priority),
         [](common_params & params, int prio) {
             if (prio < 0 || prio > 3) {
                 throw std::invalid_argument("invalid value");
             }
-            params.cpuparams_batch.priority = (enum ggml_sched_priority) prio;
+            params.compute.prefill.priority = (enum ggml_sched_priority) prio;
+            params.compute.prefill.priority_set = true;
         }
     ));
     add_opt(common_arg(
         {"--poll-batch"}, "<0|1>",
-        "use polling to wait for work (default: same as --poll)",
+        "prefill polling level (default: same as --poll)",
         [](common_params & params, int value) {
-            params.cpuparams_batch.poll = value;
+            std::string error;
+            if (value < 0 || !common_compute_settings_set_poll(params.compute, true, value, error)) {
+                throw std::invalid_argument(value < 0 ? "prefill polling level must be 0 or 1" : error);
+            }
         }
     ));
     add_opt(common_arg(
@@ -3966,6 +4002,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "Use strict CPU placement for draft model (default: same as --cpu-strict)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams.strict_cpu = value;
+            params.speculative.draft.cpuparams.strict_cpu_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -3976,6 +4013,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.cpuparams.priority = (enum ggml_sched_priority) prio;
+            params.speculative.draft.cpuparams.priority_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -3983,6 +4021,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "Use polling to wait for draft model work (default: same as --poll)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams.poll = value;
+            params.speculative.draft.cpuparams.poll_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4010,6 +4049,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "Use strict CPU placement for draft model (default: --cpu-strict-draft)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams_batch.strict_cpu = value;
+            params.speculative.draft.cpuparams_batch.strict_cpu_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4020,6 +4060,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.cpuparams_batch.priority = (enum ggml_sched_priority) prio;
+            params.speculative.draft.cpuparams_batch.priority_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
@@ -4027,6 +4068,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "Use polling to wait for draft model work (default: --poll-draft)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams_batch.poll = value;
+            params.speculative.draft.cpuparams_batch.poll_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(

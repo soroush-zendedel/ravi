@@ -137,6 +137,14 @@ static void arguments() {
     };
     auto normal = parse({"llama-cli", "--offline"});
     require(!normal.output_afsun && normal.out_file.empty());
+    require(normal.compute.policy == common_compute_policy::performance);
+    require(normal.compute.decode.n_threads == normal.compute.prefill.n_threads);
+    require(normal.compute.decode.poll == 50 && normal.compute.prefill.poll == 50);
+    const auto default_report = common_compute_settings_format(normal.compute);
+    require(default_report.find("Compute policy: performance") != std::string::npos);
+    require(default_report.find(common_compute_backend_uses_openmp() ? "Compiled CPU backend: OpenMP" :
+                                "Compiled CPU backend: GGML persistent workers") != std::string::npos);
+    require(default_report.find("Prefill/decode worker pool: shared") != std::string::npos);
     for (auto flag : {"--output", "-o", "--output-file"}) {
         auto file = parse({"llama-cli", "--offline", flag, "result.txt"});
         require(!file.output_afsun && file.out_file == "result.txt");
@@ -144,6 +152,38 @@ static void arguments() {
     require(parse({"llama-cli", "--offline", "--output-file", "afsun"}).out_file == "afsun");
     auto defaults = parse({"llama-cli", "--offline", "--output", "afsun"});
     require(defaults.output_afsun && defaults.afsun_device.empty() && defaults.afsun_layout.empty());
+
+    if (common_compute_backend_uses_openmp()) {
+        std::vector<std::string> args{"llama-cli", "--offline", "--compute-policy", "human", "-m", "mock.gguf"};
+        std::vector<char *> argv;
+        for (auto & arg : args) { argv.push_back(arg.data()); }
+        common_params unsupported;
+        require(!common_params_parse(argv.size(), argv.data(), unsupported, LLAMA_EXAMPLE_CLI));
+    } else {
+        auto human = parse({"llama-cli", "--offline", "--compute-policy", "human"});
+        require(human.compute.policy == common_compute_policy::human);
+        require(human.compute.decode.poll == 0 && human.compute.prefill.poll == 0);
+
+        auto overrides = parse({"llama-cli", "--offline", "--compute-policy", "human", "--poll", "20",
+                                "--poll-batch", "1", "-t", "4", "-tb", "3", "--cpu-range", "0-3",
+                                "--cpu-range-batch", "4-5", "--cpu-strict", "1", "--cpu-strict-batch", "0"});
+        require(overrides.compute.decode.n_threads == 4 && overrides.compute.prefill.n_threads == 3);
+        require(overrides.compute.decode.poll == 20 && overrides.compute.prefill.poll == 1);
+        require(overrides.compute.decode.strict_cpu && !overrides.compute.prefill.strict_cpu);
+        require(overrides.compute.decode.mask_valid && overrides.compute.prefill.mask_valid);
+        require(overrides.compute.decode.cpumask[0] && overrides.compute.prefill.cpumask[4]);
+    }
+
+    for (auto args : {std::vector<std::string>{"llama-cli", "--poll", "101"},
+                      std::vector<std::string>{"llama-cli", "--poll-batch", "2"}}) {
+        args.push_back("--offline");
+        args.push_back("-m");
+        args.push_back("mock.gguf");
+        std::vector<char *> argv;
+        for (auto & arg : args) { argv.push_back(arg.data()); }
+        common_params invalid;
+        require(!common_params_parse(argv.size(), argv.data(), invalid, LLAMA_EXAMPLE_CLI));
+    }
 }
 
 static void protocol() {
@@ -538,7 +578,7 @@ static std::string integration(const char * cli, const char * model, std::string
                     require(poll(&p, 1, 1000) == 0);
                     long used = ticks(pid, true) - before;
                     printf("producer CPU ticks during 1 s hold: %ld\n", used);
-                    require(used == 0);
+                    require(used <= 1); // procfs reports CPU time in 10 ms ticks
                     event = steady_clock::now();
                     if (mode == "SIGTERM") {
                         require(kill(pid, SIGTERM) == 0);

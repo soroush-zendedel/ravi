@@ -80,9 +80,32 @@ struct common_cpu_params {
     bool     cpumask[GGML_MAX_N_THREADS] = {false}; // CPU affinity mask.
     bool     mask_valid                  = false;   // Default: any CPU
     enum ggml_sched_priority  priority   = GGML_SCHED_PRIO_NORMAL;  // Scheduling prio : (0 - normal, 1 - medium, 2 - high, 3 - realtime)
+    bool     priority_set                = false;
     bool     strict_cpu                  = false;   // Use strict CPU placement
+    bool     strict_cpu_set              = false;
     uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
+    bool     poll_set                    = false;
 };
+
+enum class common_compute_policy {
+    performance,
+    human,
+};
+
+// Shared compute settings for CLI and future interactive configuration.
+// decode maps to --threads/--cpu-range/--poll, while prefill maps to their
+// batch counterparts. Unset prefill settings inherit the decode settings.
+struct common_compute_settings {
+    common_cpu_params decode;
+    common_cpu_params prefill;
+    common_compute_policy policy = common_compute_policy::performance;
+};
+
+bool common_compute_settings_apply_policy(common_compute_settings & settings, bool openmp_backend, std::string & error);
+bool common_compute_settings_set_policy(common_compute_settings & settings, const std::string & value, std::string & error);
+bool common_compute_settings_set_poll(common_compute_settings & settings, bool prefill, uint32_t value, std::string & error);
+bool common_compute_backend_uses_openmp();
+std::string common_compute_settings_format(const common_compute_settings & settings);
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
@@ -510,8 +533,8 @@ struct common_params {
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
 
-    common_cpu_params cpuparams;
-    common_cpu_params cpuparams_batch;
+    common_compute_settings compute;
+    bool show_compute_config = false;
 
     ggml_backend_sched_eval_callback cb_eval = nullptr;
     void * cb_eval_user_data                 = nullptr;

@@ -114,7 +114,7 @@ struct mtmd_cli_context {
         }
         vocab = llama_model_get_vocab(model);
         smpl = common_sampler_init(model, params.sampling);
-        n_threads = params.cpuparams.n_threads;
+        n_threads = params.compute.decode.n_threads;
         batch = common_batch(lctx); // batch for next token generation
         n_batch = params.n_batch;
 
@@ -163,7 +163,7 @@ struct mtmd_cli_context {
         mparams.use_gpu          = params.mmproj_use_gpu;
         mparams.device           = params.mmproj_device;
         mparams.print_timings    = true;
-        mparams.n_threads        = params.cpuparams.n_threads;
+        mparams.n_threads        = params.compute.decode.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
         mparams.image_min_tokens = params.image_min_tokens;

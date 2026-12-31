@@ -86,7 +86,7 @@ int main(int argc, char ** argv) {
         mparams.use_gpu          = params.mmproj_use_gpu;
         mparams.device           = params.mmproj_device;
         mparams.print_timings    = true;
-        mparams.n_threads        = params.cpuparams.n_threads;
+        mparams.n_threads        = params.compute.decode.n_threads;
         mparams.flash_attn_type  = params.flash_attn_type;
         mparams.warmup           = params.warmup;
         mparams.image_min_tokens = params.image_min_tokens;
