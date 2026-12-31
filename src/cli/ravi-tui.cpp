@@ -1,6 +1,7 @@
 #include "ravi-tui.h"
 
 #include "common.h"
+#include "arg.h"
 #include "configuration.h"
 
 #include <algorithm>
@@ -418,16 +419,87 @@ static void compute_screen(tui_terminal & terminal, ravi_configuration & config)
     }
 }
 
+static bool option_matches(const common_arg & option, const std::string & key) {
+    return std::any_of(option.args.begin(), option.args.end(), [&](const char * alias) {
+        return key == alias;
+    });
+}
+
+static std::string inference_setting_source(const ravi_configuration_profile & profile,
+                                            const std::vector<common_arg> & options,
+                                            const std::string & key) {
+    for (const auto & option : options) {
+        if (!option_matches(option, key)) continue;
+        std::string environment_value;
+        if (option.get_value_from_env(environment_value)) return "environment";
+        for (const auto & [stored_key, stored_value] : profile.settings) {
+            (void) stored_value;
+            if (option_matches(option, stored_key)) return "profile";
+        }
+        return "default";
+    }
+    return "unresolved";
+}
+
+std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & config,
+                                                     const std::string & profile_name,
+                                                     std::string & error) {
+    const auto profile = config.profiles.find(profile_name);
+    if (profile == config.profiles.end()) {
+        error = "saved profile does not exist: " + profile_name;
+        return {};
+    }
+
+    std::string program = "ravi";
+    std::string profile_option = "--profile";
+    std::string model_option = "--model";
+    std::string model_placeholder = "settings-only.gguf";
+    std::vector<char *> argv = {program.data(), profile_option.data(), const_cast<char *>(profile_name.c_str()),
+                                model_option.data(), model_placeholder.data()};
+    common_params params;
+    if (!common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_CLI)) {
+        error = "cannot resolve the selected profile with the CLI settings resolver";
+        return {};
+    }
+
+    common_params defaults;
+    auto context = common_params_parser_init(defaults, LLAMA_EXAMPLE_CLI);
+    const auto source = [&](const std::string & key) {
+        return inference_setting_source(profile->second, context.options, key);
+    };
+    const auto integer = [](int value) { return std::to_string(value); };
+    const auto decimal = [](double value) { return string_format("%g", value); };
+    const std::vector<std::pair<std::string, std::string>> values = {
+        {"Context size", params.n_ctx == 0 ? "Automatic (model-dependent)" : integer(params.n_ctx)},
+        {"Generation token limit", params.n_predict == -1 ? "Unlimited" : params.n_predict == -2 ? "Until context fills" : integer(params.n_predict)},
+        {"Batch size", integer(params.n_batch)},
+        {"Micro-batch size", integer(params.n_ubatch)},
+        {"Temperature", decimal(params.sampling.temp)},
+        {"Top K", integer(params.sampling.top_k)},
+        {"Top P", decimal(params.sampling.top_p)},
+        {"Repeat penalty", decimal(params.sampling.penalty_repeat)},
+    };
+    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size",
+        "--temp", "--top-k", "--top-p", "--repeat-penalty"};
+    std::vector<std::string> entries;
+    entries.reserve(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        entries.push_back(values[i].first + ": " + values[i].second + " (" + source(keys[i]) + ")");
+    }
+    return entries;
+}
+
 static void inference_screen(tui_terminal & terminal, ravi_configuration & config) {
     auto active = ensure_profile(terminal, config);
     if (!active) return;
     const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty"};
     const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty"};
     for (;;) {
-        std::vector<std::string> entries;
-        for (size_t i = 0; i < keys.size(); ++i) {
-            const std::string current = setting(config, *active, keys[i], "default");
-            entries.push_back(labels[i] + ": " + current);
+        std::string error;
+        std::vector<std::string> entries = ravi_tui_inference_settings(config, *active, error);
+        if (!error.empty()) {
+            show_message("Inference settings", error);
+            return;
         }
         entries.push_back("Back");
         auto field = select_menu(terminal, "Inference settings", "Saved profile: " + *active + " · validated by Ravi's CLI settings handlers.",
@@ -634,4 +706,21 @@ int ravi_tui_run(std::string & profile_name) {
     sigaction(SIGTERM, &old_term, nullptr);
     sigaction(SIGWINCH, &old_winch, nullptr);
     return failed ? -1 : start ? 1 : 0;
+}
+
+void ravi_tui_show_session_result(const std::string & result_json, int process_status) {
+    ravi_session_result result;
+    if (!ravi_session_result_from_json(result_json, result)) {
+        result = ravi_session_result{};
+    }
+    const std::string body = ravi_session_result_display(result, process_status);
+    const size_t newline = body.find('\n');
+    const std::string title = body.substr(0, newline);
+    const std::string detail = newline == std::string::npos ? std::string() : body.substr(newline + 1);
+    try {
+        tui_terminal terminal;
+        show_message(title, detail);
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "Ravi TUI: cannot show session result: %s\n", e.what());
+    }
 }

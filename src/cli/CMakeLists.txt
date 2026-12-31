@@ -3,6 +3,8 @@
 set(TARGET llama-cli-impl)
 
 add_library(${TARGET} cli.cpp
+                      session-result.cpp
+                      session-result.h
                       ravi-tui.cpp
                       ravi-tui.h
                       cli-client.cpp

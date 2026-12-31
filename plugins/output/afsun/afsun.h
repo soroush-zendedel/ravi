@@ -7,8 +7,19 @@
 
 class common_json;
 
+enum class afsun_failure_kind {
+    protocol_rejection,
+    unsupported_character,
+    authorization_revoked,
+    connection_failure,
+    timeout,
+    user_cancellation,
+};
+
 struct afsun_error : std::runtime_error {
-    using std::runtime_error::runtime_error;
+    afsun_error(const std::string & message, afsun_failure_kind kind = afsun_failure_kind::protocol_rejection)
+        : std::runtime_error(message), kind(kind) {}
+    afsun_failure_kind kind;
 };
 
 // Opt-in, content-free diagnostics shared with the actual inference producer.
@@ -54,6 +65,7 @@ public:
     // CPU callback: service control without blocking or aborting on pause.
     // Called synchronously by CPU worker 0; never concurrently with the producer.
     bool cancelled() noexcept;
+    afsun_failure_kind failure_kind() const noexcept { return failure_kind_; }
     // Safe producer boundary: retain generation state and wait while paused.
     void check();
     void write(const std::string & text);
@@ -67,6 +79,7 @@ private:
     std::string buffer;
     std::string session;
     std::string failure;
+    afsun_failure_kind failure_kind_ = afsun_failure_kind::protocol_rejection;
     bool negotiated = false;
     bool paused = false;
     bool probing = false;
@@ -77,7 +90,8 @@ private:
     std::chrono::seconds completion_budget{0};
 
     void connect_socket();
-    [[noreturn]] void fail(const std::string & message);
+    [[noreturn]] void fail(const std::string & message,
+                           afsun_failure_kind kind = afsun_failure_kind::protocol_rejection);
     bool ready(clock::time_point deadline);
     void send_request(const common_json & request);
     bool read_frame(common_json & reply);

@@ -55,7 +55,8 @@ static std::string read_prompt() {
 }
 
 static void generate(common_params & params, llama_context * ctx, common_chat_session & chat,
-                     common_sampler * sampler, llama_tokens & prompt, afsun_output & output, afsun_trace & trace) {
+                     common_sampler * sampler, llama_tokens & prompt, afsun_output & output, afsun_trace & trace,
+                     ravi_session_result * result) {
     auto vocab = llama_model_get_vocab(llama_get_model(ctx));
     common_batch batch(ctx);
     llama_pos pos = 0;
@@ -133,7 +134,13 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         limit = std::min<size_t>(limit, params.n_predict);
     }
     trace.token_limit = limit;
+    if (result) {
+        result->has_generated_tokens = true;
+        result->has_effective_limit = true;
+        result->effective_limit = limit;
+    }
     trace.record("generation_begin");
+    bool ended_by_eos = false;
     for (size_t i = 0; i < limit; ++i) {
         output.check();
         trace.record("sample_begin");
@@ -142,6 +149,7 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         if (!llama_vocab_is_eog(vocab, token)) {
             ++trace.generated_tokens;
         }
+        if (result) result->generated_tokens = trace.generated_tokens;
         trace.record("sample_end");
         if (llama_vocab_is_eog(vocab, token) || i + 1 == limit) {
             // Sampling has actually ended, even if the final visible delta
@@ -151,6 +159,7 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         }
         output.check();
         if (llama_vocab_is_eog(vocab, token)) {
+            ended_by_eos = true;
             break;
         }
         common_sampler_accept(sampler, token, true);
@@ -177,6 +186,10 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         trace.generation_done = true;
         trace.record("generation_end");
     }
+    if (result) {
+        const size_t context_remaining = llama_n_ctx(ctx) > prompt.size() ? llama_n_ctx(ctx) - prompt.size() : 0;
+        result->reason = ravi_session_generation_end_reason(ended_by_eos, params.n_predict, context_remaining);
+    }
     trace.record("generation_loop_end");
     if (!pending.empty()) {
         throw afsun_error("truncated generated UTF-8");
@@ -185,7 +198,7 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     trace.record("producer_finished");
 }
 
-int afsun_run(common_params & params) {
+int afsun_run(common_params & params, ravi_session_result * result) {
     afsun_trace trace;
     const char * tracing = getenv("RAVI_AFSUN_TRACE");
     trace.enabled = tracing && strcmp(tracing, "1") == 0;
@@ -256,7 +269,7 @@ int afsun_run(common_params & params) {
             return static_cast<afsun_output *>(data)->cancelled();
         }, &output);
         try {
-            generate(params, ctx, chat, sampler.get(), prompt, output, trace);
+            generate(params, ctx, chat, sampler.get(), prompt, output, trace, result);
         } catch (...) {
             llama_set_abort_callback(ctx, nullptr, nullptr);
             throw;
@@ -266,8 +279,31 @@ int afsun_run(common_params & params) {
         return 0;
     } catch (const afsun_error & e) {
         fprintf(stderr, "Afsun: %s\n", e.what());
+        if (result) {
+            switch (e.kind) {
+                case afsun_failure_kind::unsupported_character:
+                    result->reason = ravi_session_end_reason::unsupported_character;
+                    break;
+                case afsun_failure_kind::authorization_revoked:
+                    result->reason = ravi_session_end_reason::authorization_revoked;
+                    break;
+                case afsun_failure_kind::connection_failure:
+                    result->reason = ravi_session_end_reason::connection_failure;
+                    break;
+                case afsun_failure_kind::timeout:
+                    result->reason = ravi_session_end_reason::timeout;
+                    break;
+                case afsun_failure_kind::user_cancellation:
+                    result->reason = ravi_session_end_reason::user_cancellation;
+                    break;
+                case afsun_failure_kind::protocol_rejection:
+                    result->reason = ravi_session_end_reason::afsun_rejection;
+                    break;
+            }
+        }
     } catch (const std::exception &) {
         fprintf(stderr, "Afsun: invalid protocol data or chat processing failure\n");
+        if (result) result->reason = ravi_session_end_reason::afsun_rejection;
     }
     return 1;
 }

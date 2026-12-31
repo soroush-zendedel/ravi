@@ -14,9 +14,26 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void report_tui_session_result(const ravi_session_result & result) {
+    const char * descriptor = std::getenv("RAVI_TUI_RESULT_FD");
+    if (!descriptor || !*descriptor) return;
+    char * end = nullptr;
+    const long fd = std::strtol(descriptor, &end, 10);
+    if (!end || *end || fd < 0 || fd > 0x7fffffff) return;
+    const std::string payload = ravi_session_result_to_json(result) + '\n';
+    size_t written = 0;
+    while (written < payload.size()) {
+        const ssize_t count = ::write(static_cast<int>(fd), payload.data() + written, payload.size() - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return;
+        written += static_cast<size_t>(count);
+    }
+}
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -66,6 +83,11 @@ int llama_cli(int argc, char ** argv) {
 
             char profile_option[] = "--profile";
             char * session_argv[] = {const_cast<char *>(session_program.c_str()), profile_option, profile.data(), nullptr};
+            int result_pipe[2] = {-1, -1};
+            if (::pipe(result_pipe) != 0) {
+                std::fprintf(stderr, "Ravi: cannot create session result pipe: %s\n", std::strerror(errno));
+                continue;
+            }
 
             struct sigaction ignore{};
             struct sigaction old_int{};
@@ -76,6 +98,9 @@ int llama_cli(int argc, char ** argv) {
             sigaction(SIGTERM, &ignore, &old_term);
             const pid_t child = ::fork();
             if (child == 0) {
+                ::close(result_pipe[0]);
+                const std::string result_fd = std::to_string(result_pipe[1]);
+                if (::setenv("RAVI_TUI_RESULT_FD", result_fd.c_str(), 1) != 0) _exit(127);
                 // execvp dispatches argv directly; no shell parses profile data.
                 if (session_program.find('/') != std::string::npos) ::execv(session_program.c_str(), session_argv);
                 else ::execvp(session_program.c_str(), session_argv);
@@ -84,9 +109,27 @@ int llama_cli(int argc, char ** argv) {
             }
             if (child < 0) {
                 std::fprintf(stderr, "Ravi: cannot start session process: %s\n", std::strerror(errno));
+                ::close(result_pipe[0]);
+                ::close(result_pipe[1]);
             } else {
+                ::close(result_pipe[1]);
                 int status = 0;
-                while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+                pid_t waited;
+                do {
+                    waited = ::waitpid(child, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+                std::string result_json;
+                char buffer[512];
+                for (;;) {
+                    const ssize_t count = ::read(result_pipe[0], buffer, sizeof(buffer));
+                    if (count < 0 && errno == EINTR) continue;
+                    if (count <= 0) break;
+                    result_json.append(buffer, static_cast<size_t>(count));
+                }
+                ::close(result_pipe[0]);
+                const int process_status = waited < 0 ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) :
+                    WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+                ravi_tui_show_session_result(result_json, process_status);
             }
             sigaction(SIGINT, &old_int, nullptr);
             sigaction(SIGTERM, &old_term, nullptr);
@@ -124,7 +167,10 @@ int llama_cli(int argc, char ** argv) {
             fprintf(stderr, "Cannot install Afsun interruption handlers\n");
             return 1;
         }
-        return afsun_run(params);
+        ravi_session_result result;
+        const int status = afsun_run(params, &result);
+        report_tui_session_result(result);
+        return status;
 #else
         fprintf(stderr, "Afsun output requires Linux and LLAMA_AFSUN\n");
         return 1;
@@ -155,5 +201,8 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
-    return ctx_cli.run();
+    ravi_session_result result;
+    const int status = ctx_cli.run(&result);
+    report_tui_session_result(result);
+    return status;
 }
