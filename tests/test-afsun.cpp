@@ -9,9 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <future>
+#include <sstream>
 #include <poll.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -609,6 +612,7 @@ static std::string integration(const char * cli, const char * model, std::string
 // mock socket so diagnostics cannot become an accidental backpressure source.
 struct producer_trace_reader {
     int fd;
+    pid_t producer_pid;
     const char * scenario;
     std::string buffer;
     std::vector<json> records;
@@ -637,6 +641,7 @@ struct producer_trace_reader {
                 require(entry.at("submitted_chunks") == entry.at("completed_chunks"));
             }
             entry["scenario"] = scenario;
+            entry["pid"] = producer_pid;
             printf("PRODUCER_TRACE %s\n", entry.dump().c_str());
             records.push_back(std::move(entry));
         }
@@ -679,6 +684,71 @@ struct producer_trace_reader {
     }
 };
 
+// Test-only sampling of the producer's /proc thread counters and last CPU.
+// CPU numbers are point samples; they do not establish continuous placement.
+struct cpu_signature_sampler {
+    pid_t pid = -1;
+    std::atomic<bool> stop_requested{false};
+    std::thread sampler;
+
+    void start(pid_t producer_pid) {
+        pid = producer_pid;
+        sampler = std::thread([this] {
+            while (!stop_requested.load(std::memory_order_relaxed)) {
+                std::string task_dir = "/proc/" + std::to_string(pid) + "/task";
+                DIR * dir = opendir(task_dir.c_str());
+                if (dir) {
+                    while (auto * entry = readdir(dir)) {
+                        char * end = nullptr;
+                        long tid = strtol(entry->d_name, &end, 10);
+                        if (!end || *end || tid <= 0) { continue; }
+                        std::ifstream stat(task_dir + "/" + entry->d_name + "/stat");
+                        std::string line;
+                        if (!std::getline(stat, line)) { continue; }
+                        size_t close = line.rfind(')');
+                        if (close == std::string::npos) { continue; }
+                        std::istringstream fields(line.substr(close + 2));
+                        std::vector<std::string> values;
+                        std::string value;
+                        while (fields >> value) { values.push_back(value); }
+                        if (values.size() <= 36) { continue; }
+                        std::ifstream status_file(task_dir + "/" + entry->d_name + "/status");
+                        std::string status_line;
+                        std::string allowed_cpus;
+                        while (std::getline(status_file, status_line)) {
+                            if (status_line.rfind("Cpus_allowed_list:", 0) == 0) {
+                                allowed_cpus = status_line.substr(status_line.find(':') + 1);
+                                break;
+                            }
+                        }
+                        json sample = {
+                            {"pid", pid},
+                            {"tid", tid},
+                            {"monotonic_ns", duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()},
+                            {"utime_ticks", values[11]},
+                            {"stime_ticks", values[12]},
+                            {"last_cpu", values[36]},
+                            {"allowed_cpus", allowed_cpus},
+                        };
+                        flockfile(stdout);
+                        fprintf(stdout, "CPU_SAMPLE %s\n", sample.dump().c_str());
+                        funlockfile(stdout);
+                    }
+                    closedir(dir);
+                }
+                std::this_thread::sleep_for(milliseconds(5));
+            }
+        });
+    }
+
+    void stop() {
+        stop_requested.store(true, std::memory_order_relaxed);
+        if (sampler.joinable()) { sampler.join(); }
+    }
+
+    ~cpu_signature_sampler() { stop(); }
+};
+
 static void same_producer_progress(const json & a, const json & b) {
     for (auto key : {"samples", "generated_tokens", "decode_started", "decode_completed", "decode_in_flight",
                      "generated_bytes", "parser_fed_bytes", "visible_bytes", "reasoning_bytes", "utf8_suffix_bytes",
@@ -689,7 +759,8 @@ static void same_producer_progress(const json & a, const json & b) {
 }
 
 static std::string producer_backpressure(const char * cli, const char * model, const char * scenario,
-                                         bool slow, bool long_prompt, bool pause_prefill = false, bool owner_defaults = false) {
+                                         bool slow, bool long_prompt, bool pause_prefill = false, bool owner_defaults = false,
+                                         int thread_count = 4, const char * signature_mode = nullptr) {
     endpoint peer;
     int diagnostic[2];
     require(pipe(diagnostic) == 0);
@@ -705,6 +776,12 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     auto pid = fork();
     require(pid >= 0);
     if (!pid) {
+        if (signature_mode) {
+            cpu_set_t allowed;
+            CPU_ZERO(&allowed);
+            for (int cpu = 0; cpu < thread_count; ++cpu) { CPU_SET(cpu, &allowed); }
+            if (sched_setaffinity(0, sizeof(allowed), &allowed) != 0) { _exit(126); }
+        }
         close(diagnostic[0]);
         dup2(diagnostic[1], STDERR_FILENO);
         close(diagnostic[1]);
@@ -713,14 +790,24 @@ static std::string producer_backpressure(const char * cli, const char * model, c
         if (owner_defaults) {
             execl(cli, cli, "-m", model, "--offline", "--output", "afsun", "-n", "1024", "-p", prompt.c_str(), nullptr);
         } else {
-            execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", "4", "-n", "40", "--temp", "0",
-                  "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+            std::string threads = std::to_string(thread_count);
+            if (signature_mode) {
+                std::string cpu_range = "0-" + std::to_string(thread_count - 1);
+                execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
+                      "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "-n", "40", "--temp", "0",
+                      "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+            } else {
+                execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(), "-n", "40",
+                      "--temp", "0", "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+            }
         }
         _exit(127);
     }
     close(diagnostic[1]);
-    producer_trace_reader trace{diagnostic[0], scenario, {}, {}};
+    producer_trace_reader trace{diagnostic[0], pid, scenario, {}, {}};
     trace.wait("model_load_end");
+    cpu_signature_sampler cpu_samples;
+    if (signature_mode) { cpu_samples.start(pid); }
     peer.start();
     peer.grant(false, true);
     if (pause_prefill) {
@@ -770,11 +857,17 @@ static std::string producer_backpressure(const char * cli, const char * model, c
             require(accepted.at("generated_tokens").get<size_t>() > resumed_from);
             verify_resume = false;
         }
-        if (slow && (!owner_defaults || chunks <= 16 || chunks % 32 == 0)) {
-            trace.hold(peer, milliseconds(250));
+        int pace_ms = slow ? 250 : 0;
+        bool pause_after_chunk = slow;
+        if (signature_mode) {
+            pace_ms = std::string(signature_mode) == "paced" ? 100 : 0;
+            pause_after_chunk = std::string(signature_mode) == "paused";
+        }
+        if (pace_ms && (!owner_defaults || chunks <= 16 || chunks % 32 == 0)) {
+            trace.hold(peer, milliseconds(pace_ms));
             same_producer_progress(accepted, trace.records.back());
         }
-        if (slow && chunks == (owner_defaults ? 16 : 4)) {
+        if (pause_after_chunk && chunks == (owner_defaults ? 16 : 4)) {
             require(accepted.at("generation_done") == false);
             require(accepted.at("generated_tokens").get<size_t>() < accepted.at("token_limit").get<size_t>());
             after = trace.records.size();
@@ -811,12 +904,22 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     require(!verify_resume && chunks > 4);
     peer.finish();
     int status;
-    require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    rusage usage{};
+    require(wait4(pid, &status, 0, &usage) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    cpu_samples.stop();
     rewind(terminal);
     require(fgetc(terminal) == EOF);
     fclose(terminal);
     close(diagnostic[0]);
     printf("producer backpressure %s: passed, %zu chunks, %zu bytes\n", scenario, chunks, received.size());
+    if (signature_mode) {
+        printf("PROCESS_RESULT %s\n", json({
+            {"scenario", scenario}, {"pid", pid}, {"threads_configured", thread_count},
+            {"cpu_range", "0-" + std::to_string(thread_count - 1)}, {"peak_rss_kb", usage.ru_maxrss},
+            {"user_seconds", usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6},
+            {"system_seconds", usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6},
+        }).dump().c_str());
+    }
     return received;
 }
 
@@ -836,6 +939,13 @@ int main(int argc, char ** argv) try {
         require(producer_backpressure(argv[2], argv[3], "short_slow_pause", true, false) == reference);
         auto long_reference = producer_backpressure(argv[2], argv[3], "long_slow_pause", true, true);
         require(producer_backpressure(argv[2], argv[3], "long_prefill_pause", false, true, true) == long_reference);
+    } else if (argc == 6 && std::string(argv[1]) == "--producer-cpu-signature") {
+        int threads = std::stoi(argv[4]);
+        std::string mode = argv[5];
+        require((threads == 1 || threads == 2 || threads == 4 || threads == 6) &&
+                (mode == "native" || mode == "paced" || mode == "paused"));
+        producer_backpressure(argv[2], argv[3], ("signature_" + std::to_string(threads) + "_" + mode).c_str(),
+                              false, false, false, false, threads, mode.c_str());
     } else {
         require(argc == 3);
         auto baseline = integration(argv[1], argv[2], "success");
