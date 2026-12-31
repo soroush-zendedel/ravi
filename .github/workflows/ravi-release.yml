@@ -142,6 +142,8 @@ jobs:
             release/ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz \
             release/ravi-v0.1.0-alpha.1-linux-amd64.deb \
             release/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
             --title 'Ravi v0.1.0-alpha.1' \
             --notes 'Linux x86_64 CPU-only alpha prerelease. Afsun output requires the separate native Afsun service and manual physical authorization.' \
             --prerelease
