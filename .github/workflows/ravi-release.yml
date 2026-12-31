@@ -1,10 +1,16 @@
-name: Ravi v0.1.0-alpha.1 Linux x86_64 release
+name: Ravi Linux x86_64 release
 
 on:
   push:
     tags:
-      - v0.1.0-alpha.1
+      - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: Ravi package version (without the leading v)
+        required: true
+        default: 0.2.0-alpha.1
+        type: string
 
 permissions:
   contents: read
@@ -14,6 +20,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      - name: Resolve release version
+        env:
+          RAW_VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          version="$RAW_VERSION"
+          version=${version#v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Checkout source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
@@ -22,22 +37,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y cmake ninja-build g++ dpkg-dev binutils file curl gzip
 
-      - name: Configure portable alpha release
-        run: cmake --fresh --preset ravi-release
+      - name: Configure portable release
+        run: |
+          suffix=${VERSION#0.2.0}
+          cmake --fresh --preset ravi-release -DLLAMA_VERSION_SUFFIX="$suffix"
 
       - name: Build runtime once
         run: cmake --build --preset ravi-release --parallel "$(nproc)" --target ravi llama-server
 
       - name: Package archive and Debian package
-        run: scripts/package-ravi-runtime.sh build/release "$RUNNER_TEMP/ravi-release"
+        run: scripts/package-ravi-runtime.sh build/release "$RUNNER_TEMP/ravi-release" "$VERSION"
 
       - name: Upload release packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: ravi-v0.1.0-alpha.1-linux-x86_64
+          name: ravi-linux-x86_64-${{ github.run_id }}
           path: |
-            ${{ runner.temp }}/ravi-release/ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz
-            ${{ runner.temp }}/ravi-release/ravi-v0.1.0-alpha.1-linux-amd64.deb
+            ${{ runner.temp }}/ravi-release/ravi-*-linux-x86_64.tar.gz
+            ${{ runner.temp }}/ravi-release/ravi-*-linux-amd64.deb
             ${{ runner.temp }}/ravi-release/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -47,31 +64,42 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Resolve release version
+        env:
+          RAW_VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          version="$RAW_VERSION"
+          version=${version#v}
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Checkout validation helpers
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - name: Download packages
         uses: actions/download-artifact@v6
         with:
-          name: ravi-v0.1.0-alpha.1-linux-x86_64
+          name: ravi-linux-x86_64-${{ github.run_id }}
           path: release
 
       - name: Verify checksums and package metadata
         run: |
           cd release
           sha256sum --check SHA256SUMS
-          test "$(dpkg-deb -f ravi-v0.1.0-alpha.1-linux-amd64.deb Architecture)" = amd64
-          test "$(dpkg-deb -f ravi-v0.1.0-alpha.1-linux-amd64.deb Version)" = '0.1.0~alpha.1'
-          dpkg-deb -f ravi-v0.1.0-alpha.1-linux-amd64.deb Depends
-          tar -tzf ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz > archive.list
-          dpkg-deb --contents ravi-v0.1.0-alpha.1-linux-amd64.deb > deb.list
+          deb="ravi-v${VERSION}-linux-amd64.deb"
+          archive="ravi-v${VERSION}-linux-x86_64.tar.gz"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          expected_deb_version=$(sed 's/-/~/1' <<<"$VERSION")
+          test "$(dpkg-deb -f "$deb" Version)" = "$expected_deb_version"
+          dpkg-deb -f "$deb" Depends
+          tar -tzf "$archive" > archive.list
+          dpkg-deb --contents "$deb" > deb.list
           ! grep -Eiq '(\.gguf$|test-fixtures|python|cuda|vulkan|rocm|metal|opencl|build/(local|release))' archive.list deb.list
 
       - name: Validate archive runtime and CPU modules
         run: |
           mkdir extracted
-          tar -xzf release/ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz -C extracted
-          runtime=extracted/ravi-v0.1.0-alpha.1-linux-x86_64
+          tar -xzf "release/ravi-v${VERSION}-linux-x86_64.tar.gz" -C extracted
+          runtime="extracted/ravi-v${VERSION}-linux-x86_64"
           file "$runtime/bin/ravi" | grep -q 'x86-64'
           compgen -G "$runtime/bin/libggml-cpu-*.so" >/dev/null
           for elf in "$runtime"/bin/*; do
@@ -88,12 +116,13 @@ jobs:
       - name: Test Debian install, reinstall and removal in a temporary root
         run: |
           root="$RUNNER_TEMP/ravi-deb-root"
+          deb="release/ravi-v${VERSION}-linux-amd64.deb"
           mkdir -p "$root/etc/ravi"
           printf 'preserve-me\n' > "$root/etc/ravi/user.conf"
-          sudo dpkg --root="$root" --force-depends --install release/ravi-v0.1.0-alpha.1-linux-amd64.deb
-          test -x "$root/usr/lib/ravi/v0.1.0-alpha.1/bin/ravi"
+          sudo dpkg --root="$root" --force-depends --install "$deb"
+          test -x "$root/usr/lib/ravi/v${VERSION}/bin/ravi"
           test "$(cat "$root/etc/ravi/user.conf")" = preserve-me
-          sudo dpkg --root="$root" --force-depends --install release/ravi-v0.1.0-alpha.1-linux-amd64.deb
+          sudo dpkg --root="$root" --force-depends --install "$deb"
           test "$(cat "$root/etc/ravi/user.conf")" = preserve-me
           sudo dpkg --root="$root" --force-depends --remove ravi
           test -f "$root/etc/ravi/user.conf"
@@ -104,9 +133,9 @@ jobs:
 
       - name: Test extracted CLI inference and server health
         run: |
-          runtime="$RUNNER_TEMP/ravi-release-check/ravi-v0.1.0-alpha.1-linux-x86_64"
+          runtime="$RUNNER_TEMP/ravi-release-check/ravi-v${VERSION}-linux-x86_64"
           mkdir -p "$RUNNER_TEMP/ravi-release-check"
-          tar -xzf release/ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz -C "$RUNNER_TEMP/ravi-release-check"
+          tar -xzf "release/ravi-v${VERSION}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/ravi-release-check"
           "$runtime/bin/ravi" -m "$RUNNER_TEMP/ravi-model.gguf" -p 'Reply with one word: ready.' -n 8 --no-display-prompt
           "$runtime/bin/llama-server" -m "$RUNNER_TEMP/ravi-model.gguf" --host 127.0.0.1 --port 18080 -c 512 > "$RUNNER_TEMP/ravi-server.log" 2>&1 &
           server_pid=$!
@@ -123,27 +152,42 @@ jobs:
 
   publish:
     needs: validate
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0-alpha.1'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - name: Require the compatible Afsun release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v0.2.0-beta.3 \
+            --repo soroush-zendedel/afsun \
+            --json isDraft \
+            --jq 'select(.isDraft == false)' >/dev/null
+
+      - name: Resolve release version
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Checkout release notes
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
       - name: Download validated packages
         uses: actions/download-artifact@v6
         with:
-          name: ravi-v0.1.0-alpha.1-linux-x86_64
+          name: ravi-linux-x86_64-${{ github.run_id }}
           path: release
 
       - name: Publish alpha prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v0.1.0-alpha.1 \
-            release/ravi-v0.1.0-alpha.1-linux-x86_64.tar.gz \
-            release/ravi-v0.1.0-alpha.1-linux-amd64.deb \
+          gh release create "v${VERSION}" \
+            "release/ravi-v${VERSION}-linux-x86_64.tar.gz" \
+            "release/ravi-v${VERSION}-linux-amd64.deb" \
             release/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --title 'Ravi v0.1.0-alpha.1' \
-            --notes 'Linux x86_64 CPU-only alpha prerelease. Afsun output requires the separate native Afsun service and manual physical authorization.' \
+            --title "Ravi v${VERSION} — Tea Break" \
+            --notes-file docs/releases/v0.2.0-alpha.1.md \
             --prerelease

@@ -18,6 +18,30 @@ using json = common_json;
 
 static constexpr size_t max_line = 2048;
 static constexpr size_t max_chars = 64;
+
+void afsun_trace::record(const char * event) const {
+    if (!enabled) {
+        return;
+    }
+    // No token IDs, text, approval codes, paths or session identifiers.
+    json entry = {
+        {"event", event}, {"monotonic_ns", duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()},
+        {"prefill_done", prefill_done}, {"prefill_tokens", prefill_tokens},
+        {"prefill_batches", prefill_batches}, {"token_limit", token_limit},
+        {"context_tokens", context_tokens}, {"batch_tokens", batch_tokens},
+        {"threads", threads}, {"batch_threads", batch_threads},
+        {"samples", samples}, {"generated_tokens", generated_tokens},
+        {"decode_started", decode_started}, {"decode_completed", decode_completed},
+        {"response_decodes", prefill_done ? decode_completed - prefill_batches : 0},
+        {"decode_in_flight", decode_in_flight}, {"generation_done", generation_done},
+        {"generated_bytes", generated_bytes}, {"parser_fed_bytes", parser_fed_bytes},
+        {"visible_bytes", visible_bytes}, {"reasoning_bytes", reasoning_bytes}, {"utf8_suffix_bytes", utf8_suffix_bytes},
+        {"pending_output_bytes", pending_output_bytes}, {"in_flight_bytes", in_flight_bytes},
+        {"submitted_chunks", submitted_chunks}, {"accepted_chunks", accepted_chunks}, {"completed_chunks", completed_chunks},
+    };
+    fprintf(stderr, "AFSUN_TRACE %s\n", entry.dump().c_str());
+}
+
 static size_t scalar_size(const std::string & text, size_t pos) {
     auto cp = common_parse_utf8_codepoint(text, pos);
     if (cp.status == utf8_parse_result::INCOMPLETE) {
@@ -43,7 +67,7 @@ size_t afsun_utf8_prefix(const std::string & text) {
     return pos;
 }
 
-afsun_output::afsun_output(const std::atomic<bool> & interrupted) : interrupted(interrupted) {
+afsun_output::afsun_output(const std::atomic<bool> & interrupted, afsun_trace * trace) : interrupted(interrupted), trace(trace) {
     connect_socket();
 }
 
@@ -112,10 +136,15 @@ bool afsun_output::ready(clock::time_point deadline) {
 }
 
 void afsun_output::check() {
+    bool waiting = false;
     do {
         service();
         if (!paused) {
             return;
+        }
+        if (trace && !waiting) {
+            trace->record("producer_paused_boundary");
+            waiting = true;
         }
         ready(wakeup(clock::time_point::max()));
     } while (true);
@@ -207,6 +236,9 @@ bool afsun_output::control(const json & reply) {
             completion_deadline = clock::now() + completion_budget;
         }
         paused = next;
+        if (trace) {
+            trace->record(paused ? "pause_observed" : "resume_observed");
+        }
         return true;
     }
     if (reply.contains("capabilities") && !session.empty()) {
@@ -370,6 +402,10 @@ void afsun_output::write(const std::string & text) {
         fail("missing text grant");
     }
     size_t pos = 0;
+    if (trace) {
+        trace->pending_output_bytes = text.size();
+        trace->record("output_pending");
+    }
     while (pos < text.size()) {
         check();
         size_t start = pos;
@@ -383,13 +419,28 @@ void afsun_output::write(const std::string & text) {
             ++count;
         }
         send_request({{"v", 1}, {"op", "text"}, {"session", session}, {"text", text.substr(start, pos - start)}});
+        if (trace) {
+            ++trace->submitted_chunks;
+            trace->in_flight_bytes = pos - start;
+            trace->record("chunk_submitted");
+        }
         auto accepted = receive(5);
         if (accepted.size() != 3 || !count_is(accepted, "accepted", count)) {
             fail("invalid acceptance");
         }
+        if (trace) {
+            ++trace->accepted_chunks;
+            trace->record("chunk_accepted");
+        }
         auto complete = receive(7 * count + 10, true);
         if (complete.size() != 3 || !count_is(complete, "complete", count)) {
             fail("invalid completion");
+        }
+        if (trace) {
+            ++trace->completed_chunks;
+            trace->pending_output_bytes -= pos - start;
+            trace->in_flight_bytes = 0;
+            trace->record("chunk_completed");
         }
     }
 }

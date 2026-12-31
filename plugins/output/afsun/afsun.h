@@ -11,9 +11,40 @@ struct afsun_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Opt-in, content-free diagnostics shared with the actual inference producer.
+// All access is serialized by the producer / synchronous CPU callback.
+struct afsun_trace {
+    bool enabled = false;
+    bool prefill_done = false;
+    bool generation_done = false;
+    bool decode_in_flight = false;
+    size_t prefill_tokens = 0;
+    size_t prefill_batches = 0;
+    size_t token_limit = 0;
+    size_t context_tokens = 0;
+    size_t batch_tokens = 0;
+    int threads = 0;
+    int batch_threads = 0;
+    size_t samples = 0;
+    size_t generated_tokens = 0;
+    size_t decode_started = 0;
+    size_t decode_completed = 0;
+    size_t generated_bytes = 0;
+    size_t parser_fed_bytes = 0; // retained history, not an unsent-output queue
+    size_t visible_bytes = 0;
+    size_t reasoning_bytes = 0;
+    size_t utf8_suffix_bytes = 0;
+    size_t pending_output_bytes = 0; // visible bytes awaiting completion
+    size_t in_flight_bytes = 0;
+    size_t submitted_chunks = 0;
+    size_t accepted_chunks = 0;
+    size_t completed_chunks = 0;
+    void record(const char * event) const;
+};
+
 class afsun_output {
 public:
-    explicit afsun_output(const std::atomic<bool> & interrupted);
+    explicit afsun_output(const std::atomic<bool> & interrupted, afsun_trace * trace = nullptr);
     ~afsun_output();
     afsun_output(const afsun_output &) = delete;
     afsun_output & operator=(const afsun_output &) = delete;
@@ -31,6 +62,7 @@ public:
 private:
     using clock = std::chrono::steady_clock;
     const std::atomic<bool> & interrupted;
+    afsun_trace * trace;
     int fd = -1;
     std::string buffer;
     std::string session;

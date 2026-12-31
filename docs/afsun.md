@@ -54,6 +54,7 @@ only when the physical authorization grant confirms that feature and the
 initial `running` state. No new CLI flag is needed. A grant without features
 continues in legacy mode, with no asynchronous state or liveness messages.
 
+Published Afsun v0.2.0-beta.3 negotiates pause support through the grant.
 Published Afsun v0.2.0-beta.2 rejects the open feature field. Only an exact
 `invalid_request` as the first reply, before any pending approval, permits
 one fresh connection with a legacy open. Ravi prints that fallback and asks
@@ -248,6 +249,11 @@ The owner separately reported successful native model-to-Afsun typing at `e19b11
 
 ## Stage 23B validation report
 
+A later [producer backpressure investigation](afsun-backpressure.md) measures
+actual sampling/decoding counters separately from output acknowledgements and
+CPU-idle observations. It includes opt-in, content-free tracing and focused
+slow-delivery tests.
+
 Baseline: clean `main` at `1e9db0403e6f28ba68b29fe66047286790c19552`,
 verified against origin before creating `feature/afsun-pause-resume`.
 The sibling Afsun checkout was read at `f4df34e` and its v0.2.0-beta.2 tag;
@@ -303,3 +309,12 @@ mock event to process exit, respectively, including cleanup. These single
 local observations are not latency guarantees or physical key-release
 measurements. The joint Stage 23A/23B device, desktop, liveness and cleanup
 checks above remain required before merging or releasing.
+
+### Owner-reported Stage 23B physical validation
+
+The owner confirmed live typing-speed adjustment, pause and resume, and an
+extended pause followed by successful continuation. The owner also
+disconnected the physical authorization device while paused; Ravi terminated
+after revocation and did not continue automatically when the device was
+reconnected. These are owner-reported physical checks. No physical timing
+measurements were collected.

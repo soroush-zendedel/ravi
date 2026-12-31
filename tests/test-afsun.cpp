@@ -605,6 +605,221 @@ static std::string integration(const char * cli, const char * model, std::string
     return received;
 }
 
+// Content-free trace from the actual producer, drained independently of the
+// mock socket so diagnostics cannot become an accidental backpressure source.
+struct producer_trace_reader {
+    int fd;
+    const char * scenario;
+    std::string buffer;
+    std::vector<json> records;
+
+    void pump(int timeout) {
+        pollfd p{fd, POLLIN, 0};
+        int rc = poll(&p, 1, timeout);
+        require(rc >= 0);
+        if (!rc) { return; }
+        char bytes[4096];
+        ssize_t n = read(fd, bytes, sizeof(bytes));
+        require(n > 0);
+        buffer.append(bytes, n);
+        size_t end;
+        while ((end = buffer.find('\n')) != std::string::npos) {
+            auto line = buffer.substr(0, end);
+            buffer.erase(0, end + 1);
+            const std::string prefix = "AFSUN_TRACE ";
+            if (line.compare(0, prefix.size(), prefix) != 0) { continue; }
+            auto entry = json::parse(line.substr(prefix.size()));
+            if (!records.empty()) {
+                require(entry.at("monotonic_ns").get<int64_t>() >= records.back().at("monotonic_ns").get<int64_t>());
+            }
+            require(entry.at("submitted_chunks").get<size_t>() - entry.at("completed_chunks").get<size_t>() <= 1);
+            if (entry.at("event") == "sample_begin" || entry.at("event") == "decode_begin") {
+                require(entry.at("submitted_chunks") == entry.at("completed_chunks"));
+            }
+            entry["scenario"] = scenario;
+            printf("PRODUCER_TRACE %s\n", entry.dump().c_str());
+            records.push_back(std::move(entry));
+        }
+    }
+
+    json wait(const char * event, size_t after = 0) {
+        auto deadline = steady_clock::now() + seconds(20);
+        for (;;) {
+            for (; after < records.size(); ++after) {
+                if (records[after].at("event") == event) { return records[after]; }
+            }
+            require(steady_clock::now() < deadline);
+            pump(100);
+        }
+    }
+
+    json request(endpoint & peer) {
+        for (;;) {
+            pollfd p[] = {{fd, POLLIN, 0}, {peer.fd, POLLIN, 0}};
+            require(poll(p, 2, 20000) > 0);
+            if (p[0].revents) { pump(0); }
+            if (p[1].revents) { return peer.read_request(); }
+        }
+    }
+
+    void hold(endpoint & peer, milliseconds duration, bool paused = false) {
+        auto deadline = steady_clock::now() + duration;
+        while (steady_clock::now() < deadline) {
+            auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+            pollfd p[] = {{fd, POLLIN, 0}, {peer.fd, POLLIN, 0}};
+            require(poll(p, 2, std::max<int64_t>(0, left)) >= 0);
+            if (p[1].revents) {
+                // Keep liveness independent of delivery. No additional text
+                // submission or close is legal during a blocked interval.
+                require(peer.read_request().at("op") == "capabilities");
+                peer.grant(false, true, true, paused);
+            }
+            if (p[0].revents) { pump(0); }
+        }
+    }
+};
+
+static void same_producer_progress(const json & a, const json & b) {
+    for (auto key : {"samples", "generated_tokens", "decode_started", "decode_completed", "decode_in_flight",
+                     "generated_bytes", "parser_fed_bytes", "visible_bytes", "reasoning_bytes", "utf8_suffix_bytes",
+                     "pending_output_bytes", "in_flight_bytes", "submitted_chunks", "accepted_chunks",
+                     "completed_chunks", "generation_done"}) {
+        require(a.at(key) == b.at(key));
+    }
+}
+
+static std::string producer_backpressure(const char * cli, const char * model, const char * scenario,
+                                         bool slow, bool long_prompt, bool pause_prefill = false, bool owner_defaults = false) {
+    endpoint peer;
+    int diagnostic[2];
+    require(pipe(diagnostic) == 0);
+    FILE * terminal = tmpfile();
+    require(terminal);
+    std::string prompt = "Write a story about a green boat.";
+    if (owner_defaults) {
+        prompt = "Write a long philosophical story about a traveler seeking meaning.";
+    }
+    if (long_prompt) {
+        for (int i = 0; i < 700; ++i) { prompt += " word"; }
+    }
+    auto pid = fork();
+    require(pid >= 0);
+    if (!pid) {
+        close(diagnostic[0]);
+        dup2(diagnostic[1], STDERR_FILENO);
+        close(diagnostic[1]);
+        dup2(fileno(terminal), STDOUT_FILENO);
+        setenv("RAVI_AFSUN_TRACE", "1", 1);
+        if (owner_defaults) {
+            execl(cli, cli, "-m", model, "--offline", "--output", "afsun", "-n", "1024", "-p", prompt.c_str(), nullptr);
+        } else {
+            execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", "4", "-n", "40", "--temp", "0",
+                  "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+        }
+        _exit(127);
+    }
+    close(diagnostic[1]);
+    producer_trace_reader trace{diagnostic[0], scenario, {}, {}};
+    trace.wait("model_load_end");
+    peer.start();
+    peer.grant(false, true);
+    if (pause_prefill) {
+        trace.wait("decode_begin");
+        size_t after = trace.records.size();
+        peer.state(true);
+        auto observed = trace.wait("pause_observed", after);
+        require(observed.at("decode_in_flight") == true && observed.at("generated_tokens") == 0);
+        auto boundary = trace.wait("producer_paused_boundary", after);
+        require(boundary.at("decode_in_flight") == false && boundary.at("generation_done") == false);
+        require(boundary.at("decode_started") == boundary.at("decode_completed"));
+        trace.hold(peer, seconds(3), true);
+        same_producer_progress(boundary, trace.records.back());
+        after = trace.records.size();
+        peer.state(false);
+        same_producer_progress(boundary, trace.wait("resume_observed", after));
+    }
+    auto prefill = trace.wait("prefill_end");
+    require(prefill.at("generated_tokens") == 0 && prefill.at("prefill_done") == true);
+    std::string received; // compare in memory only; never log content
+    size_t chunks = 0;
+    size_t resumed_from = 0;
+    bool verify_resume = false;
+    for (;;) {
+        auto request = trace.request(peer);
+        if (request.at("op") == "capabilities") {
+            peer.grant(false, true, true, false);
+            continue;
+        }
+        if (request.at("op") == "close") { break; }
+        require(request.at("op") == "text");
+        auto text = request.at("text").get<std::string>();
+        size_t count = 0;
+        for (size_t i = 0; i < text.size(); ++count) {
+            auto cp = common_parse_utf8_codepoint(text, i);
+            require(cp.status == utf8_parse_result::SUCCESS);
+            i += cp.bytes_consumed;
+        }
+        require(count > 0 && count <= 64);
+        received += text;
+        ++chunks;
+        size_t after = trace.records.size();
+        peer.ack("accepted", count);
+        auto accepted = trace.wait("chunk_accepted", after);
+        require(accepted.at("submitted_chunks") == chunks && accepted.at("completed_chunks") == chunks - 1);
+        if (verify_resume) {
+            require(accepted.at("generated_tokens").get<size_t>() > resumed_from);
+            verify_resume = false;
+        }
+        if (slow && (!owner_defaults || chunks <= 16 || chunks % 32 == 0)) {
+            trace.hold(peer, milliseconds(250));
+            same_producer_progress(accepted, trace.records.back());
+        }
+        if (slow && chunks == (owner_defaults ? 16 : 4)) {
+            require(accepted.at("generation_done") == false);
+            require(accepted.at("generated_tokens").get<size_t>() < accepted.at("token_limit").get<size_t>());
+            after = trace.records.size();
+            // Release completion credit before pausing. The pause test must
+            // block the live producer, not merely wait for this chunk's ACK.
+            peer.send_line(json({{"v", 1}, {"ok", true}, {"complete", count}}).dump() + "\n" +
+                           "{\"v\":1,\"ok\":true,\"event\":\"session_state\",\"state\":\"paused\"}\n");
+            auto boundary = trace.wait("producer_paused_boundary", after);
+            require(boundary.at("generation_done") == false && boundary.at("decode_in_flight") == false);
+            require(boundary.at("pending_output_bytes") == 0 && boundary.at("completed_chunks") == chunks);
+            trace.hold(peer, seconds(3), true);
+            same_producer_progress(boundary, trace.records.back());
+            after = trace.records.size();
+            peer.state(false);
+            auto resumed = trace.wait("resume_observed", after);
+            same_producer_progress(boundary, resumed);
+            resumed_from = resumed.at("generated_tokens").get<size_t>();
+            verify_resume = true;
+        } else {
+            peer.ack("complete", count);
+        }
+    }
+    auto end = trace.wait("producer_finished");
+    auto generation_end = trace.wait("generation_end");
+    if (owner_defaults) {
+        require(end.at("generated_tokens").get<size_t>() > resumed_from);
+        require(end.at("generated_tokens").get<size_t>() <= 1024);
+    } else {
+        require(generation_end.at("generated_tokens") == 40 && generation_end.at("completed_chunks") == chunks - 1);
+        require(end.at("generated_tokens") == 40);
+    }
+    require(end.at("generation_done") == true);
+    require(end.at("pending_output_bytes") == 0 && end.at("completed_chunks") == chunks);
+    require(!verify_resume && chunks > 4);
+    peer.finish();
+    int status;
+    require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    rewind(terminal);
+    require(fgetc(terminal) == EOF);
+    fclose(terminal);
+    close(diagnostic[0]);
+    printf("producer backpressure %s: passed, %zu chunks, %zu bytes\n", scenario, chunks, received.size());
+    return received;
+}
+
 int main(int argc, char ** argv) try {
     setbuf(stdout, nullptr);
     alarm(240);
@@ -614,6 +829,13 @@ int main(int argc, char ** argv) try {
         negotiation();
         pause_boundaries();
         pause_deadlines();
+    } else if (argc == 4 && std::string(argv[1]) == "--producer-owner-profile") {
+        producer_backpressure(argv[2], argv[3], "owner_defaults_1024", true, false, false, true);
+    } else if (argc == 4 && std::string(argv[1]) == "--producer-backpressure") {
+        auto reference = producer_backpressure(argv[2], argv[3], "short_immediate", false, false);
+        require(producer_backpressure(argv[2], argv[3], "short_slow_pause", true, false) == reference);
+        auto long_reference = producer_backpressure(argv[2], argv[3], "long_slow_pause", true, true);
+        require(producer_backpressure(argv[2], argv[3], "long_prefill_pause", false, true, true) == long_reference);
     } else {
         require(argc == 3);
         auto baseline = integration(argv[1], argv[2], "success");
