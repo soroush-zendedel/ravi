@@ -4,7 +4,7 @@ set -euo pipefail
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 build_dir=${1:-"$repo_dir/build/release"}
 output_dir=${2:-"$repo_dir/dist"}
-version=${3:-"0.2.0-alpha.1"}
+version=${3:-}
 build_dir=$(cd "$build_dir" && pwd)
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
@@ -13,6 +13,18 @@ if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
 fi
 if [[ ! -x "$build_dir/bin/ravi" || ! -x "$build_dir/bin/llama-server" ]]; then
     echo "error: build directory must contain ravi and llama-server: $build_dir" >&2
+    exit 1
+fi
+if [[ -z "$version" ]]; then
+    version=$("$build_dir/bin/ravi" --version | sed -n '1s/^version: \([^ ]*\).*/\1/p')
+    if [[ -z "$version" ]]; then
+        echo "error: could not read Ravi version from $build_dir/bin/ravi; pass it as the third argument" >&2
+        exit 1
+    fi
+fi
+release_notes="$repo_dir/docs/releases/v${version}.md"
+if [[ ! -f "$release_notes" ]]; then
+    echo "error: release notes not found for version $version: $release_notes" >&2
     exit 1
 fi
 for tool in dpkg-deb dpkg-shlibdeps sha256sum strip tar gzip file ldd; do
@@ -76,7 +88,9 @@ cp -a "$repo_dir/licenses" "$payload/share/doc/ravi/"
 cp "$repo_dir/docs/afsun.md" "$repo_dir/docs/afsun-backpressure.md" "$repo_dir/docs/build.md" "$repo_dir/docs/models.md" \
     "$repo_dir/docs/function-calling.md" "$repo_dir/docs/multimodal.md" "$repo_dir/docs/install.md" \
     "$payload/share/doc/ravi/docs/"
-cp "$repo_dir/docs/releases/v0.2.0-alpha.1.md" "$payload/share/doc/ravi/docs/releases/"
+cp "$release_notes" "$payload/share/doc/ravi/docs/releases/"
+cp -a "$repo_dir/docs/stage24b" "$repo_dir/docs/stage24c" "$repo_dir/docs/stage25" "$repo_dir/docs/stage25c" \
+    "$payload/share/doc/ravi/docs/"
 cp "$repo_dir/src/server/README.md" "$payload/share/doc/ravi/docs/server.md"
 cp -a "$repo_dir/resources/grammars" "$repo_dir/resources/templates" "$payload/share/ravi/resources/"
 

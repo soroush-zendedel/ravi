@@ -87,7 +87,7 @@ The Linux x86_64 alpha release builds the CLI and server once, then creates a re
 ```sh
 cmake --fresh --preset ravi-release
 cmake --build --preset ravi-release --parallel --target ravi llama-server
-scripts/package-ravi-runtime.sh build/release dist 0.2.0-alpha.1
+scripts/package-ravi-runtime.sh build/release dist 0.3.0-alpha.1
 cd dist && sha256sum --check SHA256SUMS
 ```
 
