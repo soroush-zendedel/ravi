@@ -86,3 +86,15 @@ Diagnostics show the CPU backend, logical and physical CPU counts, saved
 compute settings, and observed process affinity. Human policy remains
 unavailable in an OpenMP build; the TUI displays the required
 `-DGGML_OPENMP=OFF` build guidance and does not substitute another policy.
+
+## Owner physical validation procedure
+
+On the owner's desktop, run `ravi` in a terminal, select a local model, choose
+or create a profile, set output to Afsun, and explicitly choose Start session.
+Enter the prompt in Ravi's existing prompt, then complete Afsun's manual
+authorization and focus-delay flow. Verify typed output, pause/resume where
+available, cancellation, and that the TUI returns only after the session ends.
+For revocation, disconnect the authorized device while paused, verify the
+session terminates, reconnect, and confirm Ravi does not continue or replay
+the session. No authorization grant or physical device state is stored by the
+TUI. Development checks use mock/local PTYs and do not inject physical input.
