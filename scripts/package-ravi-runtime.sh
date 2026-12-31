@@ -63,6 +63,11 @@ done
 for path in "$bin_dir"/*; do
     [[ -f "$path" && ! -L "$path" ]] || continue
     file -b "$path" | grep -q '^ELF ' || continue
+    ldd_output=$(ldd "$path")
+    if grep -Eiq 'lib(gomp|omp)(\.so|[.-])' <<<"$ldd_output"; then
+        echo "error: standard Ravi packages must use the persistent-worker CPU backend without an OpenMP runtime: $path" >&2
+        exit 1
+    fi
     strip --strip-unneeded "$path"
 done
 

@@ -2,6 +2,13 @@
 
 Local Linux development branch `feature/ravi-cpu-only`. The owner review and Stage 23 physical validation gate remains open.
 
+Stage 25C runtime update: standard Ravi local and portable release presets use
+GGML's non-OpenMP persistent CPU workers. Both Performance and Human policies
+are available in the same standard executable. The optional `ravi-openmp`
+preset remains for development compatibility and is not packaged. The Stage 24
+build descriptions and measurements below are historical and retain the
+backend and configuration used at that time.
+
 Stage 24 changes the official support target to Linux x86_64 only. The architecture experiment recorded below is historical Stage 23 validation and does not indicate current support. No ARM build or test was run for Stage 24.
 
 | Revision | Local commit |
@@ -12,13 +19,13 @@ Stage 24 changes the official support target to Linux x86_64 only. The architect
 
 The implementation retains the upstream MIT license, AUTHORS and third-party notices. Internal library names, the C API, architecture implementations, CPU kernels and Afsun producer are unchanged. The new native `ravi` target and `llama-cli` share the CLI implementation. No public release, history rewrite or system install was performed.
 
-## Stage 24 x86_64 runtime
+## Stage 24 x86_64 runtime (historical configuration)
 
 Ravi is the Linux x86_64 CPU-only engine for RaviOS, derived from the llama.cpp source snapshot imported at `634586a`. The upstream commit identifier for that snapshot is unknown. This repository keeps the existing source history as a local development and recovery reference; a future public export may use a clean initial commit while retaining this attribution.
 
 Linux x86_64 is the only supported platform. Windows, macOS, and ARM are outside the support and release scope. Historical ARM build results below record work performed in Stage 23 and do not establish current support. The isolated non-x86 CPU implementation directories and registrations have since been removed; shared portable source may still contain architecture conditionals.
 
-The release preset uses an x86-64-v1 baseline and dynamically selects a compatible x86 CPU backend. It builds 14 CPU variants, including x64, SSE4.2, Ivy Bridge, Haswell, Skylake-X, Alder Lake, Zen 4, and Sapphire Rapids. `GGML_NATIVE` is disabled so the primary executable does not require the build host's instruction set. No GPU backend or SDK is configured.
+At Stage 24, the release preset used an x86-64-v1 baseline and dynamically selected a compatible x86 CPU backend. It built 14 CPU variants, including x64, SSE4.2, Ivy Bridge, Haswell, Skylake-X, Alder Lake, Zen 4, and Sapphire Rapids. `GGML_NATIVE` was disabled so the primary executable did not require the build host's instruction set. No GPU backend or SDK was configured. Stage 25C retains these portable dispatch settings and changes the standard worker backend to non-OpenMP.
 
 | Artifact or tree | Measured size |
 | --- | ---: |
@@ -31,7 +38,7 @@ The release preset uses an x86-64-v1 baseline and dynamically selects a compatib
 | Source working tree, excluding `.git` and build directories | 126 MiB |
 | Git object database | 41 MiB (39.94 MiB packed) |
 
-The archive SHA-256 from the validation build was `97892bcfe6e799e513f0e49cd5b3578de10444c1d466af531c8ce8c3fbdb7c68`. The archive contains both public executables, their private Ravi shared libraries, all CPU dispatch modules, and license, attribution, README, and Afsun documentation. The target system supplies glibc, libstdc++, OpenMP, and OpenSSL. No GPU runtime is linked or needed. Development build tools and model weights are excluded. Sizes vary by compiler and build host; the workflow emits a fresh archive and checksum.
+The archive SHA-256 from the historical validation build was `97892bcfe6e799e513f0e49cd5b3578de10444c1d466af531c8ce8c3fbdb7c68`. That archive contained both public executables, their private Ravi shared libraries, all CPU dispatch modules, and license, attribution, README, and Afsun documentation. Its target system supplied glibc, libstdc++, OpenMP, and OpenSSL. No GPU runtime was linked or needed. Development build tools and model weights were excluded. Current package dependencies are derived from the packaged ELF files by the release workflow.
 
 The pinned Qwen2.5 0.5B Q2_K validation model was 415,182,688 bytes and is acquired only by explicitly running `scripts/get-ravi-test-model.sh`. It is not part of the source tree or runtime package.
 

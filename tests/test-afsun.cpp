@@ -839,7 +839,17 @@ static std::string producer_backpressure(const char * cli, const char * model, c
             std::string threads = std::to_string(thread_count);
             if (signature_mode) {
                 std::string cpu_range = "0-" + std::to_string(thread_count - 1);
-                if (std::string(wait_strategy) == "ggml-poll0") {
+                if (std::string(wait_strategy) == "persistent-human") {
+                    execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
+                          "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "--compute-policy", "human",
+                          "-n", "40", "--temp", "0", "--seed", "42", "-p", prompt.c_str(),
+                          "--output", "afsun", nullptr);
+                } else if (std::string(wait_strategy) == "persistent-performance") {
+                    execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
+                          "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "--compute-policy", "performance",
+                          "-n", "40", "--temp", "0", "--seed", "42", "-p", prompt.c_str(),
+                          "--output", "afsun", nullptr);
+                } else if (std::string(wait_strategy) == "ggml-poll0") {
                     execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
                           "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "--poll", "0",
                           "--poll-batch", "0", "-n", "40", "--temp", "0", "--seed", "42", "-p",
@@ -1005,7 +1015,8 @@ int main(int argc, char ** argv) try {
         require((threads == 1 || threads == 2 || threads == 4 || threads == 6) &&
                 (mode == "native" || mode == "paced" || mode == "paused") &&
                 (wait_strategy == "openmp-default" || wait_strategy == "openmp-passive" ||
-                 wait_strategy == "ggml-poll0"));
+                 wait_strategy == "ggml-poll0" || wait_strategy == "persistent-performance" ||
+                 wait_strategy == "persistent-human"));
         std::string scenario = "signature_" + std::to_string(threads) + "_" + mode + "_" + wait_strategy;
         producer_backpressure(argv[2], argv[3], scenario.c_str(), false, false, false, false,
                               threads, mode.c_str(), wait_strategy.c_str());

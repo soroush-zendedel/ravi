@@ -47,10 +47,13 @@ defaults. A saved selected profile is shown by the management commands but is
 not activated implicitly; legacy invocations therefore cannot unexpectedly
 start Afsun output. `RAVI_MODEL_DIR` adds a discovery root only.
 
-The `human` compute policy requires Ravi's non-OpenMP persistent-worker build.
-On an OpenMP build, an explicitly requested unsupported policy fails with an
-actionable error; stored profiles do not override runtime backend capability.
-The `performance` policy preserves the selected backend's existing behavior.
+The standard Ravi executable uses GGML's non-OpenMP persistent-worker backend,
+so both `performance` and `human` policies work in the CLI and TUI without
+switching binaries. `performance` preserves that backend's normal defaults;
+`human` sets unset `--poll` and `--poll-batch` values to zero for blocking
+waits. Explicit values take precedence. The optional `ravi-openmp` development
+build supports `performance` and rejects `human` with an actionable error;
+stored profiles do not override runtime backend capability.
 `--show-compute-config` reports policy, compiled backend, requested prefill and
 decode settings, process affinity observed at report time, wait behavior, and
 whether the worker pools match. Kernel scheduling remains in control and the
@@ -83,9 +86,14 @@ authorization, focus delay, and streaming path. When the session returns, Ravi
 reopens the TUI. The TUI does not retain or reuse authorization state.
 
 Diagnostics show the CPU backend, logical and physical CPU counts, saved
-compute settings, and observed process affinity. Human policy remains
-unavailable in an OpenMP build; the TUI displays the required
-`-DGGML_OPENMP=OFF` build guidance and does not substitute another policy.
+compute settings, and observed process affinity. In an optional OpenMP build,
+the TUI explains that Human needs the standard persistent-worker runtime and
+does not substitute another policy.
+
+Owner report: the owner confirmed successful physical validation of the
+current TUI and saved-profile workflow using the non-OpenMP Human-capable
+build. This records the owner's validation report only; it adds no timing,
+CPU-placement, or energy measurements.
 
 ## Owner physical validation procedure
 
