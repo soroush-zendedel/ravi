@@ -134,6 +134,10 @@ void common_print_available_devices();
 // parse input arguments from CLI into a map
 bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<common_arg, std::string> & out_map);
 
+// Apply profile values through the same registered handlers used by CLI parsing.
+bool common_params_apply_profile_settings(common_params & params, const std::map<std::string, std::string> & settings,
+                                          llama_example ex, std::string & error);
+
 // populate preset-only arguments
 // these arguments are not treated as command line arguments
 // see: https://github.com/ggml-org/llama.cpp/issues/18163

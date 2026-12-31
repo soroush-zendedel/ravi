@@ -74,6 +74,8 @@ add_library(${TARGET}
     common.h
     console.cpp
     console.h
+    configuration.cpp
+    configuration.h
     debug.cpp
     debug.h
     download.cpp

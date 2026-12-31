@@ -1,5 +1,6 @@
 #include "arg.h"
 #include "common.h"
+#include "configuration.h"
 #include "log.h"
 
 #include "cli-context.h"
@@ -35,6 +36,11 @@ static void signal_handler(int) {
 int llama_cli(int argc, char ** argv);
 
 int llama_cli(int argc, char ** argv) {
+    if (argc >= 2 && (std::string(argv[1]) == "config" || std::string(argv[1]) == "models" ||
+                      std::string(argv[1]) == "profiles")) {
+        return ravi_configuration_cli(argc, argv);
+    }
+
     common_params params;
 
     params.verbosity = LOG_LEVEL_ERROR; // by default, less verbose logs
