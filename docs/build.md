@@ -16,6 +16,8 @@ sudo apt-get install build-essential cmake ninja-build libssl-dev
 
 The portable development preset enables tools, server, regression tests, Afsun output, and all dynamically dispatched CPU variants. For faster local iteration, `ravi-local` uses the build host's CPU instructions and builds one CPU backend. Keep the portable `ravi-release` preset for distributable binaries.
 
+`ravi-human` is a separate local preset with the same local CPU configuration and `GGML_OPENMP=OFF`, for the persistent-worker Human compute policy. It writes to `build/human` so the default OpenMP `ravi-local` build remains independent. See [Explicit Compute](stage24c/explicit-compute.md) for policy behavior and parameter precedence.
+
 ```sh
 cmake --preset ravi-local
 cmake --build --preset ravi-local --parallel

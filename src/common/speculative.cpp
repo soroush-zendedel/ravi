@@ -3211,8 +3211,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
 
         if (params_spec.cpuparams.n_threads > 0) {
-            result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
-            result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
+            result.compute.decode.n_threads       = params_spec.cpuparams.n_threads;
+            result.compute.prefill.n_threads = params_spec.cpuparams_batch.n_threads;
         }
     }
 

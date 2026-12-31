@@ -75,6 +75,15 @@
       }
     },
     {
+      "name": "ravi-human",
+      "displayName": "Ravi Linux x86_64 Human compute (persistent workers)",
+      "inherits": "ravi-local",
+      "binaryDir": "${sourceDir}/build/human",
+      "cacheVariables": {
+        "GGML_OPENMP": "OFF"
+      }
+    },
+    {
       "name": "ravi-full",
       "displayName": "Ravi Linux x86_64 full tests",
       "inherits": "ravi",
@@ -98,6 +107,11 @@
     {
       "name": "ravi-local",
       "configurePreset": "ravi-local",
+      "configuration": "Release"
+    },
+    {
+      "name": "ravi-human",
+      "configurePreset": "ravi-human",
       "configuration": "Release"
     },
     {

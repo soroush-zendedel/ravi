@@ -1285,7 +1285,7 @@ private:
             mparams.use_gpu          = params_base.mmproj_use_gpu;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
-            mparams.n_threads        = params_base.cpuparams.n_threads;
+            mparams.n_threads        = params_base.compute.decode.n_threads;
             mparams.flash_attn_type  = params_base.flash_attn_type;
             mparams.warmup           = params_base.warmup;
             mparams.image_min_tokens = params_base.image_min_tokens;

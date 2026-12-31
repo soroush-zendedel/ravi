@@ -45,6 +45,11 @@ int llama_cli(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.show_compute_config) {
+        printf("%s", common_compute_settings_format(params.compute).c_str());
+        return 0;
+    }
+
     llama_backend_init();
     llama_numa_init(params.numa);
 

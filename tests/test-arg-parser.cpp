@@ -287,7 +287,7 @@ static void test(void) {
 
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
-    assert(params.cpuparams.n_threads == 1234);
+    assert(params.compute.decode.n_threads == 1234);
 
     argv = {"binary_name", "--verbose"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -395,7 +395,7 @@ static void test(void) {
     argv = {"binary_name"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "blah.gguf");
-    assert(params.cpuparams.n_threads == 1010);
+    assert(params.compute.decode.n_threads == 1010);
 
     setenv("LLAMA_ARG_LOAD_MODE", "blah", true);
     argv = {"binary_name"};
@@ -437,7 +437,7 @@ static void test(void) {
     argv = {"binary_name", "-m", "overwritten.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
-    assert(params.cpuparams.n_threads == 1010);
+    assert(params.compute.decode.n_threads == 1010);
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");

@@ -135,6 +135,10 @@ set_target_properties(${TARGET} PROPERTIES
     MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
 )
 
+if (GGML_OPENMP_ENABLED)
+    target_compile_definitions(${TARGET} PRIVATE RAVI_GGML_OPENMP=1)
+endif()
+
 target_include_directories(${TARGET} PUBLIC .)
 target_link_libraries     (${TARGET} PUBLIC vendor::nlohmann vendor::sheredom)
 target_compile_features   (${TARGET} PUBLIC cxx_std_17)

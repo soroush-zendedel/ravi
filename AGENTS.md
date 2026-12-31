@@ -17,3 +17,13 @@ Keep changes narrowly scoped. Reuse validation results when affected code is unc
 - Afsun output: `plugins/output/afsun/`
 - Regression tests and CTest registration: `tests/`
 - Build configuration: `CMakeLists.txt`, `CMakePresets.json`, and `src/ggml/CMakeLists.txt`
+
+## User-facing interface consistency
+
+- Implement each capability once in shared core logic.
+- CLI and TUI use the same configuration validation, state transitions, and effective settings.
+- When a user-facing setting changes, check only its relevant CLI/TUI entry points.
+- Update affected TUI controls and state refresh behavior when a TUI exists.
+- Do not require a TUI control for purely internal changes.
+- Add focused tests for changed interface behavior when appropriate.
+- If the TUI does not exist yet, document this interface requirement for its implementation stage.
