@@ -9,9 +9,9 @@ The Ravi alpha package includes the native text-streaming client only. It requir
 From the checkout root, with Bash, CMake, Ninja and a C++17 compiler, run
 
 ```sh
-cmake --preset ravi
-cmake --build --preset ravi --parallel --target ravi llama-cli test-afsun
-ctest --test-dir build/release -R '^test-afsun$' --output-on-failure
+cmake --preset ravi-local
+cmake --build --preset ravi-local --parallel 4 --target ravi test-afsun
+ctest --test-dir build/local -R '^test-afsun$' --output-on-failure
 ```
 
 The preset targets Linux x86_64 and enables the server build option needed by the CLI. The adapter uses libc and the existing common library. Unsupported platforms reject the destination during configuration.
@@ -38,12 +38,141 @@ build/release/bin/ravi -m model.gguf --offline --output afsun --afsun-device DEV
 
 - `src/common/arg.cpp` and `src/common/common.h` handle CLI selection. `src/cli/CMakeLists.txt` gates Linux support and registers the test. `src/cli/cli.cpp` dispatches before creating the normal CLI context.
 - The regular CLI runs an HTTP server thread in `cli-server.h` and reads SSE in `cli-context.cpp`. The server appends results independently in `src/server/server-queue.cpp`. Blocking that reader would allow generation ahead of delivery.
-- `src/cli/afsun-chat.cpp` owns the synchronous producer. It uses common model initialization, Jinja chat session, prompt part marks, sampler, common batch and `llama_process`. No server, TCP listener, subprocess, or generated-token queue participates in keyboard mode. The CPU graph abort callback checks socket readiness and signals. The same producer checks before and after decoding and sampling. Cancellation is cooperative at graph and loop boundaries. Tokenization, parsing, sampling, a running kernel and cleanup can delay exit.
+- `src/cli/afsun-chat.cpp` owns the synchronous producer. It uses common model initialization, Jinja chat session, prompt part marks, sampler, common batch and `llama_process`. No server, TCP listener, subprocess, or generated-token queue participates in keyboard mode. The CPU graph abort callback services control frames and signals without aborting for pause alone. The same producer checks before and after decoding and sampling. Cancellation is cooperative at graph and loop boundaries. Tokenization, parsing, sampling, a running kernel and cleanup can delay exit.
 - Only appended `common_chat_session` assistant content is emitted. Separately parsed reasoning and tool calls are excluded. Special-token rendering is disabled except for parser-preserved markers. A surfaced preserved control marker or revision of delivered content stops the session. A template that classifies reasoning or markup as plain content can still type it. There is no heuristic removal or guarantee about model-authored text. A model can repeat user input. Test the template privately first.
 - This is single-turn local text chat. No remote server, media, raw completion, interactive commands, speculative pipeline, context shifting or continuation. The response is limited by the context, `-n` and a 1 MiB generated-byte cap. A one-line stdin prompt also has a 1 MiB cap. Use a template without extra stop strings. Reverse prompts, special output, JSON schema, reasoning budgets and backend sampling are rejected. User GBNF constraints are supported. Output structured as ordinary content, including JSON, remains literal.
-- `src/cli/afsun.h` and `src/cli/afsun.cpp` implement version 1 LF-delimited JSON. The decoder carries at most three incomplete UTF-8 bytes between pieces. Invalid or truncated text fails. The chat parser retains bounded answer history and may delay a delta until it can classify it. Tokens with no displayable content can advance. Each visible delta drains synchronously in requests of 1-64 Unicode scalars, at most 2048 bytes with LF, with one request outstanding. Both counts must match in order. Only completion releases the producer. Afsun controls Native, Fixed and Natural pacing and live speed edits.
-- The adapter polls during approval, focus and acknowledgements, with signal checks at most 100 ms apart during these waits. Deadlines follow the Rust client (5 s pending, 65 s grant, 5 s acceptance, 7 s per scalar plus 10 s completion, 2 s close or unsolicited message). Short writes, malformed replies, unsupported characters, denied controls, EOF and revocations are terminal. Disconnect discards outstanding work. Successful completion uses close and waits for closed. A prefix may already have reached the backend. Completion confirms backend submission only.
+- `plugins/output/afsun/afsun.h` and `plugins/output/afsun/afsun.cpp` implement version 1 LF-delimited JSON. The decoder carries at most three incomplete UTF-8 bytes between pieces. Invalid or truncated text fails. The chat parser retains bounded answer history and may delay a delta until it can classify it. Tokens with no displayable content can advance. Each visible delta drains synchronously in requests of 1-64 Unicode scalars, at most 2048 bytes with LF, with one request outstanding. Both counts must match in order. Only completion releases the producer. Afsun controls Native, Fixed and Natural pacing and live speed edits.
+- The adapter polls during approval, focus and acknowledgements, with signal checks at most 100 ms apart during these waits. Deadlines follow the Rust client (5 s pending, 65 s grant, 5 s acceptance, 7 s per scalar plus 10 s completion, 2 s close or partial frame). Negotiated pause suspends only the completion deadline as described below. Short writes, malformed replies, unsupported characters, denied controls, EOF and revocations are terminal. Disconnect discards outstanding work. Successful completion uses close and waits for closed. A prefix may already have reached the backend. Completion confirms backend submission only.
 - US covers printable ASCII. Standard Persian supports Afsun's mapped letters, punctuation, digits and ZWNJ. It does not generally accept Latin prose. No transliteration, replacement, normalization or clipboard fallback. LF and Tab require separate permissions. See Afsun `docs/architecture/0022-native-text-streaming.md`, `src/text_client.rs` and `src/daemon/external/text.rs`.
+
+## Stage 23B: cooperative pause/resume
+
+The wire contract is Afsun Stage 23A commit
+[`f4df34e74ebb47387b1a46a4be3da780c508c90e`](https://github.com/soroush-zendedel/afsun/blob/f4df34e74ebb47387b1a46a4be3da780c508c90e/docs/architecture/0022-native-text-streaming.md#stage-23a-negotiated-pauseresume-stage-23b-contract).
+Ravi requests `features:["pause_resume"]` on open and enables the protocol
+only when the physical authorization grant confirms that feature and the
+initial `running` state. No new CLI flag is needed. A grant without features
+continues in legacy mode, with no asynchronous state or liveness messages.
+
+Published Afsun v0.2.0-beta.3 negotiates pause support through the grant.
+Published Afsun v0.2.0-beta.2 rejects the open feature field. Only an exact
+`invalid_request` as the first reply, before any pending approval, permits
+one fresh connection with a legacy open. Ravi prints that fallback and asks
+for fresh physical approval. It preserves device/layout overrides. It never
+retries after a pending code, denial, grant, timeout, malformed reply or
+connection loss, and never retries text. This narrowly limited fallback was
+explicitly authorized for Stage 23B. Legacy sessions cannot pause; their
+finite completion timeout remains unchanged.
+
+Negotiated `session_state` events are consumed in socket order independently
+of acceptance, completion and capabilities replies. One adapter owns all
+reads: the synchronous producer and, while that producer is inside decode,
+CPU worker 0's existing abort callback. No new thread or service is used.
+The callback handles revocation, disconnect and liveness but lets a paused
+inference operation finish. The producer blocks in `poll` at its next safe
+boundary, retaining the same context, KV cache, sampler and generation index.
+
+The maximum inference work in flight is **one already-entered
+`llama_process` call**: at most `llama_n_batch(ctx)` prompt tokens during
+prefill (possibly several internal microbatches), or one response token
+during generation. An already-entered sampling operation may also finish
+before its following check. No further decode or sampling operation starts
+once pause is observed at a producer boundary. CPU kernels are not
+instantaneously interrupted. Token limits and context limits are unchanged;
+resume continues the same generation without a new task, model load or
+catch-up work.
+
+The loaded model, KV cache, sampler, prompt and bounded parser history stay
+in memory throughout pause; pause is not a memory-release mechanism. The
+existing 1 MiB generated-text/parser limit, incomplete UTF-8 suffix of at
+most three bytes, one pending visible delta bounded by that limit, and one
+wire chunk of at most 64 scalars remain in force. The receive buffer is at
+most 2048 bytes. No additional token queue accumulates during pause.
+Completion still provides the only credit to submit the next chunk.
+
+After observing `paused`, Ravi suspends only the chunk completion deadline.
+A transition back to `running` restores the normal `7 * scalar_count + 10`
+second completion budget. Acceptance (5 s), approval, partial-frame (2 s)
+and close (2 s) deadlines remain bounded. Negotiated sessions send one
+`capabilities` query every 15 seconds, with at most one outstanding query,
+and terminate if its reply is absent for 10 seconds. This continues during
+pause and model execution at callback boundaries. Capabilities replies give
+no completion credit and never reset a completion deadline. A silent daemon
+is detected within 25 seconds of the last query cycle, plus any currently
+uninterruptible CPU operation. EOF and socket errors terminate immediately
+when serviced. Blocking waits check signals at most 100 ms apart.
+
+Physical revocation, `stream.cancel`, Ctrl+C, SIGTERM, daemon shutdown and
+connection loss all terminate the session. Pending text is discarded by
+closing the connection; it is never flushed after cancellation. A queued
+resume cannot revive a terminated session. A new run requires new approval.
+Normal terminal, HTTP and multimodal inference keep their existing paths.
+
+### Focused owner validation (joint Stage 23A/23B gate)
+
+These are owner commands, not automated hardware tests. Use an already
+configured Afsun daemon built from `f4df34e` or a compatible later commit on
+`feature/stream-pause-resume`. Verify the checkout before building; do not
+replace a running service or change device permissions implicitly:
+
+```sh
+git -C ~/afsun branch --show-current
+git -C ~/afsun merge-base --is-ancestor f4df34e HEAD
+cargo build --manifest-path ~/afsun/Cargo.toml --locked
+~/afsun/target/debug/afsun --version
+```
+
+After stopping any previous daemon through your established workflow, run
+the built binary in a dedicated terminal:
+
+```sh
+~/afsun/target/debug/afsun daemon
+# In another terminal, configure the intended controller:
+~/afsun/target/debug/afsun tui
+```
+
+In Afsun's TUI, explicitly bind `stream.toggle_pause` (or separate `stream.pause` and
+`stream.resume`) to the intended controller. Keep LF/Tab disabled initially,
+use a matching blank disposable editor, and check stop-on-press policy: a
+press configured to revoke remains authoritative over a pause action.
+
+```sh
+cmake --preset ravi-local -S ~/ravi
+cmake --build ~/ravi/build/local --parallel 4 --target ravi test-afsun
+ctest --test-dir ~/ravi/build/local -R '^test-afsun$' --output-on-failure --timeout 150
+
+# Replace these values with the existing local model and enrolled device.
+MODEL=/absolute/path/to/model.gguf
+DEVICE_ID=your_enrolled_device_id
+~/ravi/build/local/bin/ravi -m "$MODEL" --offline --output afsun \
+    --afsun-device "$DEVICE_ID" --afsun-layout us -c 2048 -n 128 \
+    --temp 0 --seed 42 -p 'Write a short story using English letters spaces and punctuation.'
+
+# In a separate terminal, compare the code and all trusted approval details.
+~/afsun/target/debug/afsun external status "$DEVICE_ID"
+~/afsun/target/debug/afsun external approve "$DEVICE_ID" CODE
+~/afsun/target/debug/afsun external status "$DEVICE_ID"
+# On a separate cancellation run:
+~/afsun/target/debug/afsun external revoke "$DEVICE_ID"
+```
+
+Focus the editor within eight seconds after approval. Verify stderr says
+`pause/resume mode`. Pause during typing and between chunks, hold for at
+least 30 seconds, change speed while paused, then resume multiple times.
+Include one pause longer than 458 seconds to exceed the largest legacy
+64-scalar completion budget. Check exact order, no missing/duplicated text, no catch-up burst, and retained
+session identity. Repeat during a long prompt evaluation. Compare with an
+unpaused deterministic run using the same model, prompt, seed and limits.
+Repeat with a Persian model/template and matching `--afsun-layout fa`.
+
+On separate newly approved runs, cancel while paused using the bound
+`stream.cancel`, physical revocation/stop-on-press, Ctrl+C, daemon shutdown,
+and designated device disconnect. Confirm session cleanup, released keys,
+no further typing and no reconnect. Repeat ordinary typing with the
+published v0.2.0-beta.2 daemon to verify the single legacy fallback and fresh
+approval; a pause action must not claim producer support in legacy mode.
+Record desktop/editor, layouts, device transport and any delivered prefix.
+Do not merge or release until both projects pass this joint physical gate.
 
 ## Physical validation gate
 
@@ -117,3 +246,75 @@ These are single observations including process teardown. The long-prompt test w
 ### Owner-reported Stage 22 physical validation
 
 The owner separately reported successful native model-to-Afsun typing at `e19b113`, live typing-speed changes, independent use of a personal keyboard and mouse, physical interruption and revocation, and English and Persian layout behavior. These observations apply to Stage 22. Stages 23 and 24 require owner review and physical validation; automated tests do not inject desktop keyboard input.
+
+## Stage 23B validation report
+
+A later [producer backpressure investigation](afsun-backpressure.md) measures
+actual sampling/decoding counters separately from output acknowledgements and
+CPU-idle observations. It includes opt-in, content-free tracing and focused
+slow-delivery tests.
+
+Baseline: clean `main` at `1e9db0403e6f28ba68b29fe66047286790c19552`,
+verified against origin before creating `feature/afsun-pause-resume`.
+The sibling Afsun checkout was read at `f4df34e` and its v0.2.0-beta.2 tag;
+its source and working tree were left unchanged. Only the local Linux
+x86_64 CPU targets `ravi` and `test-afsun` were built. No release build,
+package generation, model download or live Afsun session was performed.
+
+The final `test-afsun` CTest run passed in **79.18 seconds**. It covers legacy
+grants and the single pre-approval rejection fallback, no fallback after
+pending approval, negotiated state handling during the CPU callback and
+producer boundaries, repeated pauses and exact 64+1 scalar chunk ordering,
+terminal cancellation without revival or further text, partial/malformed
+frames and bounded framing. Real protocol deadlines cover a 30-second pause
+beyond the one-scalar 17-second completion budget, valid paused liveness,
+missing liveness, unchanged active completion timeout despite heartbeat
+replies, and the 5-second acceptance deadline while paused. Existing UTF-8,
+denial, acknowledgement ordering/count, CLI destination and transcript-alias
+regressions also passed.
+
+All **13 optional local-GGUF scenarios** passed with Qwen2.5 0.5B (local blob
+`sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515`).
+The repeated-pause answer matched the uninterrupted reference exactly:
+167 bytes in 40 chunks. Pausing during long prompt evaluation likewise
+matched its reference: 186 bytes in 40 chunks. The Persian constrained answer
+matched all 13 bytes including ZWNJ. Denial, approval/focus/inference
+cancellation, physical-input error, SIGTERM, and paused SIGINT/revocation
+passed; all Afsun-mode subprocesses had empty stdout. The separate ordinary
+terminal/transcript smoke run exited successfully and produced the expected
+English greeting through the existing terminal path.
+
+To repeat the model scenarios, set MODEL to an existing local Qwen2.5 0.5B
+GGUF (the mock endpoint never injects desktop keys):
+
+```sh
+~/ravi/build/local/bin/test-afsun ~/ravi/build/local/bin/ravi "$MODEL"
+```
+
+Generation-thread CPU was sampled from `/proc/PID/task/PID/stat` on the
+producer/main thread at **100 ticks/second**, over two-second observation
+windows. For response pauses the mock sent completion *before* pause, so
+completion backpressure had already been released. The final run measured
+zero ticks in each of five windows: two response pauses, one prompt-evaluation
+pause, and the two paused cancellation cases. An earlier run observed one
+tick in one window; zero is below procfs resolution, not a claim of zero
+control-processing cost. These are generation-thread measurements, not
+whole-process CPU measurements. The test log's peak RSS is separately a
+whole-process lifetime maximum; pause-specific memory usage was not measured.
+Loaded model and generation state retention are preserved by the same live
+objects and verified by the resumed-output comparisons.
+
+In the final run, paused SIGINT and revocation took 37.00 ms and 36.70 ms from
+mock event to process exit, respectively, including cleanup. These single
+local observations are not latency guarantees or physical key-release
+measurements. The joint Stage 23A/23B device, desktop, liveness and cleanup
+checks above remain required before merging or releasing.
+
+### Owner-reported Stage 23B physical validation
+
+The owner confirmed live typing-speed adjustment, pause and resume, and an
+extended pause followed by successful continuation. The owner also
+disconnected the physical authorization device while paused; Ravi terminated
+after revocation and did not continue automatically when the device was
+reconnected. These are owner-reported physical checks. No physical timing
+measurements were collected.

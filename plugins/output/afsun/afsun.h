@@ -11,16 +11,50 @@ struct afsun_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Opt-in, content-free diagnostics shared with the actual inference producer.
+// All access is serialized by the producer / synchronous CPU callback.
+struct afsun_trace {
+    bool enabled = false;
+    bool prefill_done = false;
+    bool generation_done = false;
+    bool decode_in_flight = false;
+    size_t prefill_tokens = 0;
+    size_t prefill_batches = 0;
+    size_t token_limit = 0;
+    size_t context_tokens = 0;
+    size_t batch_tokens = 0;
+    int threads = 0;
+    int batch_threads = 0;
+    size_t samples = 0;
+    size_t generated_tokens = 0;
+    size_t decode_started = 0;
+    size_t decode_completed = 0;
+    size_t generated_bytes = 0;
+    size_t parser_fed_bytes = 0; // retained history, not an unsent-output queue
+    size_t visible_bytes = 0;
+    size_t reasoning_bytes = 0;
+    size_t utf8_suffix_bytes = 0;
+    size_t pending_output_bytes = 0; // visible bytes awaiting completion
+    size_t in_flight_bytes = 0;
+    size_t submitted_chunks = 0;
+    size_t accepted_chunks = 0;
+    size_t completed_chunks = 0;
+    void record(const char * event) const;
+};
+
 class afsun_output {
 public:
-    explicit afsun_output(const std::atomic<bool> & interrupted);
+    explicit afsun_output(const std::atomic<bool> & interrupted, afsun_trace * trace = nullptr);
     ~afsun_output();
     afsun_output(const afsun_output &) = delete;
     afsun_output & operator=(const afsun_output &) = delete;
 
     void authorize(const std::string & device, const std::string & layout);
     void focus();
-    bool cancelled() const;
+    // CPU callback: service control without blocking or aborting on pause.
+    // Called synchronously by CPU worker 0; never concurrently with the producer.
+    bool cancelled() noexcept;
+    // Safe producer boundary: retain generation state and wait while paused.
     void check();
     void write(const std::string & text);
     void finish();
@@ -28,13 +62,30 @@ public:
 private:
     using clock = std::chrono::steady_clock;
     const std::atomic<bool> & interrupted;
+    afsun_trace * trace;
     int fd = -1;
     std::string buffer;
     std::string session;
+    std::string failure;
+    bool negotiated = false;
+    bool paused = false;
+    bool probing = false;
+    clock::time_point next_probe{};
+    clock::time_point probe_deadline{};
+    clock::time_point partial_deadline{};
+    clock::time_point completion_deadline{};
+    std::chrono::seconds completion_budget{0};
 
-    bool ready(clock::time_point deadline) const;
+    void connect_socket();
+    [[noreturn]] void fail(const std::string & message);
+    bool ready(clock::time_point deadline);
     void send_request(const common_json & request);
-    common_json receive(int seconds);
+    bool read_frame(common_json & reply);
+    bool control(const common_json & reply);
+    void service();
+    void liveness();
+    clock::time_point wakeup(clock::time_point deadline) const;
+    common_json receive(int seconds, bool completion = false);
 };
 
 size_t afsun_utf8_prefix(const std::string & text);

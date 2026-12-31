@@ -4,7 +4,7 @@ set -euo pipefail
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 build_dir=${1:-"$repo_dir/build/release"}
 output_dir=${2:-"$repo_dir/dist"}
-version=${3:-"0.1.0-alpha.1"}
+version=${3:-"0.2.0-alpha.1"}
 build_dir=$(cd "$build_dir" && pwd)
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
@@ -28,7 +28,7 @@ stage_dir=$(mktemp -d "$output_dir/.ravi-package.XXXXXX")
 trap 'rm -rf "$stage_dir"' EXIT
 payload="$stage_dir/payload"
 bin_dir="$payload/bin"
-mkdir -p "$bin_dir" "$payload/share/doc/ravi/docs" "$payload/share/ravi/resources"
+mkdir -p "$bin_dir" "$payload/share/doc/ravi/docs/releases" "$payload/share/ravi/resources"
 
 copy_runtime_elf() {
     local elf=$1
@@ -68,9 +68,10 @@ done
 
 cp "$repo_dir/README.md" "$repo_dir/LICENSE" "$repo_dir/AUTHORS" "$payload/share/doc/ravi/"
 cp -a "$repo_dir/licenses" "$payload/share/doc/ravi/"
-cp "$repo_dir/docs/afsun.md" "$repo_dir/docs/build.md" "$repo_dir/docs/models.md" \
+cp "$repo_dir/docs/afsun.md" "$repo_dir/docs/afsun-backpressure.md" "$repo_dir/docs/build.md" "$repo_dir/docs/models.md" \
     "$repo_dir/docs/function-calling.md" "$repo_dir/docs/multimodal.md" "$repo_dir/docs/install.md" \
     "$payload/share/doc/ravi/docs/"
+cp "$repo_dir/docs/releases/v0.2.0-alpha.1.md" "$payload/share/doc/ravi/docs/releases/"
 cp "$repo_dir/src/server/README.md" "$payload/share/doc/ravi/docs/server.md"
 cp -a "$repo_dir/resources/grammars" "$repo_dir/resources/templates" "$payload/share/ravi/resources/"
 

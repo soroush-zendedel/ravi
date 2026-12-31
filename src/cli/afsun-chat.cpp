@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <poll.h>
 #include <unistd.h>
 
@@ -53,7 +55,7 @@ static std::string read_prompt() {
 }
 
 static void generate(common_params & params, llama_context * ctx, common_chat_session & chat,
-                     common_sampler * sampler, llama_tokens & prompt, afsun_output & output) {
+                     common_sampler * sampler, llama_tokens & prompt, afsun_output & output, afsun_trace & trace) {
     auto vocab = llama_model_get_vocab(llama_get_model(ctx));
     common_batch batch(ctx);
     llama_pos pos = 0;
@@ -63,12 +65,32 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         for (int i = 0; i < n; ++i) {
             batch.add(tokens[i], pos++, 0, i == n - 1);
         }
+        // Pause never aborts a partially evaluated graph: finish this one
+        // llama_process call (at most n_batch prompt tokens, or one response
+        // token), then block before sampling or scheduling another decode.
+        ++trace.decode_started;
+        trace.decode_in_flight = true;
+        trace.record("decode_begin");
         int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        trace.decode_in_flight = false;
+        if (rc == 0) {
+            ++trace.decode_completed;
+            if (!trace.prefill_done) {
+                trace.prefill_tokens += n;
+                ++trace.prefill_batches;
+            }
+        }
+        trace.record(rc == 0 ? "decode_end" : "decode_failed");
+        if (!trace.prefill_done && trace.prefill_tokens == prompt.size()) {
+            trace.prefill_done = true;
+            trace.record("prefill_end");
+        }
         output.check();
         if (rc != 0) {
             throw afsun_error("decode failed");
         }
     };
+    trace.record("prefill_begin");
     for (size_t i = 0; i < prompt.size();) {
         size_t n = std::min<size_t>(llama_n_batch(ctx), prompt.size() - i);
         decode(prompt.data() + i, n);
@@ -89,6 +111,10 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         if (msg.content.compare(0, delivered.size(), delivered) != 0) {
             throw afsun_error("chat parser revised delivered content");
         }
+        trace.visible_bytes = msg.content.size();
+        trace.reasoning_bytes = msg.reasoning_content.size();
+        trace.pending_output_bytes = msg.content.size() - delivered.size();
+        trace.record("parser_result");
         if (msg.content.size() > delivered.size()) {
             for (const auto & marker : controls) {
                 if (!marker.empty() && msg.content.find(marker) != std::string::npos) {
@@ -106,9 +132,23 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     if (params.n_predict >= 0) {
         limit = std::min<size_t>(limit, params.n_predict);
     }
+    trace.token_limit = limit;
+    trace.record("generation_begin");
     for (size_t i = 0; i < limit; ++i) {
         output.check();
+        trace.record("sample_begin");
         llama_token token = common_sampler_sample(sampler, ctx, -1);
+        ++trace.samples;
+        if (!llama_vocab_is_eog(vocab, token)) {
+            ++trace.generated_tokens;
+        }
+        trace.record("sample_end");
+        if (llama_vocab_is_eog(vocab, token) || i + 1 == limit) {
+            // Sampling has actually ended, even if the final visible delta
+            // still needs delivery. Keep this distinct from loop/drain exit.
+            trace.generation_done = true;
+            trace.record("generation_end");
+        }
         output.check();
         if (llama_vocab_is_eog(vocab, token)) {
             break;
@@ -117,11 +157,14 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
         bool preserved = params.sampling.preserved_tokens.count(token) != 0;
         auto piece = common_token_to_piece(vocab, token, preserved);
         bytes += piece.size();
+        trace.generated_bytes = bytes;
         if (bytes > 1024 * 1024) {
             throw afsun_error("response exceeds parser limit");
         }
         pending.append(piece, token);
         size_t end = afsun_utf8_prefix(pending.text);
+        trace.utf8_suffix_bytes = pending.text.size() - end;
+        trace.parser_fed_bytes += end;
         if (end) {
             emit(chat.feed(pending.substr(0, end)));
             pending = pending.substr(end);
@@ -130,13 +173,22 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
             decode(&token, 1);
         }
     }
+    if (!trace.generation_done) {
+        trace.generation_done = true;
+        trace.record("generation_end");
+    }
+    trace.record("generation_loop_end");
     if (!pending.empty()) {
         throw afsun_error("truncated generated UTF-8");
     }
     emit(chat.finish());
+    trace.record("producer_finished");
 }
 
 int afsun_run(common_params & params) {
+    afsun_trace trace;
+    const char * tracing = getenv("RAVI_AFSUN_TRACE");
+    trace.enabled = tracing && strcmp(tracing, "1") == 0;
     try {
         common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
         if (!params.server_base.empty() || params.model.path.empty() || !params.image.empty() ||
@@ -153,12 +205,19 @@ int afsun_run(common_params & params) {
         params.n_parallel = 1;
         params.warmup = false;
         params.load_progress_callback = [](float, void *) { return !afsun_interrupted(); };
+        trace.record("model_load_begin");
         auto init = common_init_from_params(params);
+        trace.record("model_load_end");
         auto ctx = init->context();
         auto model = init->model();
         if (!ctx || !model || llama_model_has_encoder(model) || !llama_model_has_decoder(model)) {
             throw afsun_error("cannot initialize local decoder model");
         }
+        trace.context_tokens = llama_n_ctx(ctx);
+        trace.batch_tokens = llama_n_batch(ctx);
+        trace.threads = llama_n_threads(ctx);
+        trace.batch_threads = llama_n_threads_batch(ctx);
+        trace.record("model_ready");
         auto vocab = llama_model_get_vocab(model);
         auto templates = common_chat_templates_init(model, params.chat_template);
         common_chat_templates_inputs inputs;
@@ -188,14 +247,16 @@ int afsun_run(common_params & params) {
             throw afsun_error("invalid sampler or prompt does not fit context");
         }
 
-        afsun_output output(interrupted);
+        afsun_output output(interrupted, trace.enabled ? &trace : nullptr);
         output.authorize(params.afsun_device, params.afsun_layout);
         output.focus();
+        // CPU worker 0 services the same adapter synchronously while this
+        // producer waits in decode. It aborts only for terminal cancellation.
         llama_set_abort_callback(ctx, [](void * data) {
             return static_cast<afsun_output *>(data)->cancelled();
         }, &output);
         try {
-            generate(params, ctx, chat, sampler.get(), prompt, output);
+            generate(params, ctx, chat, sampler.get(), prompt, output, trace);
         } catch (...) {
             llama_set_abort_callback(ctx, nullptr, nullptr);
             throw;
