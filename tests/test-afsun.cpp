@@ -760,7 +760,8 @@ static void same_producer_progress(const json & a, const json & b) {
 
 static std::string producer_backpressure(const char * cli, const char * model, const char * scenario,
                                          bool slow, bool long_prompt, bool pause_prefill = false, bool owner_defaults = false,
-                                         int thread_count = 4, const char * signature_mode = nullptr) {
+                                         int thread_count = 4, const char * signature_mode = nullptr,
+                                         const char * wait_strategy = "openmp-default") {
     endpoint peer;
     int diagnostic[2];
     require(pipe(diagnostic) == 0);
@@ -787,15 +788,27 @@ static std::string producer_backpressure(const char * cli, const char * model, c
         close(diagnostic[1]);
         dup2(fileno(terminal), STDOUT_FILENO);
         setenv("RAVI_AFSUN_TRACE", "1", 1);
+        if (signature_mode && std::string(wait_strategy) == "openmp-passive") {
+            setenv("OMP_WAIT_POLICY", "PASSIVE", 1);
+        } else if (signature_mode && std::string(wait_strategy) == "openmp-default") {
+            unsetenv("OMP_WAIT_POLICY");
+        }
         if (owner_defaults) {
             execl(cli, cli, "-m", model, "--offline", "--output", "afsun", "-n", "1024", "-p", prompt.c_str(), nullptr);
         } else {
             std::string threads = std::to_string(thread_count);
             if (signature_mode) {
                 std::string cpu_range = "0-" + std::to_string(thread_count - 1);
-                execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
-                      "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "-n", "40", "--temp", "0",
-                      "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+                if (std::string(wait_strategy) == "ggml-poll0") {
+                    execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
+                          "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "--poll", "0",
+                          "--poll-batch", "0", "-n", "40", "--temp", "0", "--seed", "42", "-p",
+                          prompt.c_str(), "--output", "afsun", nullptr);
+                } else {
+                    execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(),
+                          "--cpu-range", cpu_range.c_str(), "--cpu-strict", "1", "-n", "40", "--temp",
+                          "0", "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
+                }
             } else {
                 execl(cli, cli, "-m", model, "--offline", "-c", "1024", "-t", threads.c_str(), "-n", "40",
                       "--temp", "0", "--seed", "42", "-p", prompt.c_str(), "--output", "afsun", nullptr);
@@ -913,11 +926,17 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     close(diagnostic[0]);
     printf("producer backpressure %s: passed, %zu chunks, %zu bytes\n", scenario, chunks, received.size());
     if (signature_mode) {
+        uint64_t output_digest = UINT64_C(14695981039346656037);
+        for (unsigned char byte : received) {
+            output_digest = (output_digest ^ byte) * UINT64_C(1099511628211);
+        }
         printf("PROCESS_RESULT %s\n", json({
             {"scenario", scenario}, {"pid", pid}, {"threads_configured", thread_count},
+            {"wait_strategy", wait_strategy},
             {"cpu_range", "0-" + std::to_string(thread_count - 1)}, {"peak_rss_kb", usage.ru_maxrss},
             {"user_seconds", usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6},
             {"system_seconds", usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6},
+            {"output_fnv1a64", output_digest},
         }).dump().c_str());
     }
     return received;
@@ -939,13 +958,17 @@ int main(int argc, char ** argv) try {
         require(producer_backpressure(argv[2], argv[3], "short_slow_pause", true, false) == reference);
         auto long_reference = producer_backpressure(argv[2], argv[3], "long_slow_pause", true, true);
         require(producer_backpressure(argv[2], argv[3], "long_prefill_pause", false, true, true) == long_reference);
-    } else if (argc == 6 && std::string(argv[1]) == "--producer-cpu-signature") {
+    } else if ((argc == 6 || argc == 7) && std::string(argv[1]) == "--producer-cpu-signature") {
         int threads = std::stoi(argv[4]);
         std::string mode = argv[5];
+        std::string wait_strategy = argc == 7 ? argv[6] : "openmp-default";
         require((threads == 1 || threads == 2 || threads == 4 || threads == 6) &&
-                (mode == "native" || mode == "paced" || mode == "paused"));
-        producer_backpressure(argv[2], argv[3], ("signature_" + std::to_string(threads) + "_" + mode).c_str(),
-                              false, false, false, false, threads, mode.c_str());
+                (mode == "native" || mode == "paced" || mode == "paused") &&
+                (wait_strategy == "openmp-default" || wait_strategy == "openmp-passive" ||
+                 wait_strategy == "ggml-poll0"));
+        std::string scenario = "signature_" + std::to_string(threads) + "_" + mode + "_" + wait_strategy;
+        producer_backpressure(argv[2], argv[3], scenario.c_str(), false, false, false, false,
+                              threads, mode.c_str(), wait_strategy.c_str());
     } else {
         require(argc == 3);
         auto baseline = integration(argv[1], argv[2], "success");
