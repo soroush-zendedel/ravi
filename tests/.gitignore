@@ -1,0 +1,12 @@
+*
+!*.*
+!snapshots/
+!fusion/
+!llama-context/
+!fixtures/
+!fixtures/vocab/
+!fixtures/vocab/manifest.tsv
+*.o
+ggml-common.h
+**/*.swp
+!peg-parser

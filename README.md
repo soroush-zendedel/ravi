@@ -1,0 +1,41 @@
+# Ravi
+
+Ravi is a CPU-only GGUF inference engine for Linux x86_64, developed for RaviOS. It provides the `ravi` terminal executable, a headless HTTP inference server, benchmark tools, structured output and function calling. Its CPU backend uses runtime feature detection to select compatible x86 SIMD, AVX, AVX2, AVX-512, and AMX implementations.
+
+Ravi is derived from the llama.cpp 1.1.1-dev source snapshot imported in commit `634586a`. The original upstream commit identifier is unknown. Ravi keeps the original MIT license, copyright notices, third-party notices, llama and ggml APIs, and upstream attribution. See [LICENSE](LICENSE), [AUTHORS](AUTHORS), and [third-party licenses](licenses/).
+
+## Build and run
+
+The supported target is Linux x86_64. The release preset compiles for a portable x86_64 baseline and enables runtime-selected CPU variants, so the binary does not require the CPU that built it. It does not configure GPU SDKs or accelerator backends.
+
+```sh
+cmake --preset ravi-local
+cmake --build --preset ravi-local --parallel
+ctest --test-dir build/local -L quick --output-on-failure
+build/local/bin/ravi -m model.gguf --offline
+build/local/bin/llama-server -m model.gguf --host 127.0.0.1 --port 8080
+```
+
+Use a local model. Ravi does not download model weights during configuration or build. For dependencies and the minimal runtime archive, see [Build Ravi](docs/build.md).
+
+Ravi consumes prepared GGUF models. Conversion, quantization, adapter export, and other model preparation use external tools and are outside Ravi. See [model inputs](docs/models.md).
+
+## Afsun output
+
+The CLI can stream one generated response through Afsun with manual physical authorization, producer backpressure, live typing-speed control, cancellation, and revocation. US English and the supported Persian layout are available. Text is sent to the focused window after the owner approves the request in Afsun. Automated checks use a mock endpoint and do not send desktop keyboard input.
+
+```sh
+build/release/bin/ravi -m model.gguf --output afsun
+```
+
+Read [Afsun output and authorization](docs/afsun.md) before use. Current limits include single-turn local text chat, no media or tool execution in keyboard mode, and characters outside the selected Afsun layout are rejected.
+
+## Project records
+
+- [Stage 23 storage, compatibility and CPU report](docs/ravi.md)
+- [Architecture and test scopes](docs/architecture.md)
+- [Build and test instructions](docs/build.md)
+- [Model compatibility](docs/models.md)
+- [Function calling](docs/function-calling.md)
+- [C API](include/llama.h)
+- [Server usage](src/server/README.md)

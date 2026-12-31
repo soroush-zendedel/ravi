@@ -1,0 +1,6 @@
+add_library(ravi-afsun-output STATIC afsun.cpp)
+set_target_properties(ravi-afsun-output PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(ravi-afsun-output PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(ravi-afsun-output PRIVATE ${PROJECT_SOURCE_DIR}/src/common)
+target_link_libraries(ravi-afsun-output PUBLIC llama-common)
+target_compile_features(ravi-afsun-output PRIVATE cxx_std_17)

@@ -1,0 +1,212 @@
+#include "afsun.h"
+#include "afsun-chat.h"
+#include "chat.h"
+#include "common.h"
+#include "log.h"
+#include "sampling.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <poll.h>
+#include <unistd.h>
+
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler requires lock-free stores");
+static std::atomic<bool> interrupted{false};
+
+bool afsun_interrupted() {
+    return interrupted.load();
+}
+
+void afsun_interrupt() {
+    interrupted.store(true);
+}
+
+static std::string read_prompt() {
+    fprintf(stderr, "Enter one prompt before authorization:\n");
+    std::string prompt;
+    while (!afsun_interrupted()) {
+        pollfd input{STDIN_FILENO, POLLIN, 0};
+        int rc = poll(&input, 1, 100);
+        if (rc == 0 || (rc < 0 && errno == EINTR)) {
+            continue;
+        }
+        char bytes[4096];
+        ssize_t n = rc < 0 ? -1 : read(STDIN_FILENO, bytes, sizeof(bytes));
+        if (n < 0) {
+            throw afsun_error("cannot read prompt");
+        }
+        auto end = std::find(bytes, bytes + n, '\n');
+        prompt.append(bytes, end);
+        if (prompt.size() > 1024 * 1024) {
+            throw afsun_error("stdin prompt exceeds 1 MiB");
+        }
+        if (n == 0 || end != bytes + n) {
+            if (prompt.empty()) {
+                throw afsun_error("missing prompt");
+            }
+            return prompt;
+        }
+    }
+    throw afsun_error("interrupted");
+}
+
+static void generate(common_params & params, llama_context * ctx, common_chat_session & chat,
+                     common_sampler * sampler, llama_tokens & prompt, afsun_output & output) {
+    auto vocab = llama_model_get_vocab(llama_get_model(ctx));
+    common_batch batch(ctx);
+    llama_pos pos = 0;
+    auto decode = [&](llama_token * tokens, int n) {
+        output.check();
+        batch.clear();
+        for (int i = 0; i < n; ++i) {
+            batch.add(tokens[i], pos++, 0, i == n - 1);
+        }
+        int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        output.check();
+        if (rc != 0) {
+            throw afsun_error("decode failed");
+        }
+    };
+    for (size_t i = 0; i < prompt.size();) {
+        size_t n = std::min<size_t>(llama_n_batch(ctx), prompt.size() - i);
+        decode(prompt.data() + i, n);
+        for (size_t j = i; j < i + n; ++j) {
+            common_sampler_accept(sampler, prompt[j], false);
+        }
+        i += n;
+    }
+
+    std::vector<std::string> controls;
+    for (auto id : params.sampling.preserved_tokens) {
+        if (llama_vocab_is_control(vocab, id)) {
+            controls.push_back(common_token_to_piece(vocab, id, true));
+        }
+    }
+    std::string delivered;
+    auto emit = [&](const common_chat_msg & msg) {
+        if (msg.content.compare(0, delivered.size(), delivered) != 0) {
+            throw afsun_error("chat parser revised delivered content");
+        }
+        if (msg.content.size() > delivered.size()) {
+            for (const auto & marker : controls) {
+                if (!marker.empty() && msg.content.find(marker) != std::string::npos) {
+                    throw afsun_error("chat parser exposed a control token");
+                }
+            }
+            output.write(msg.content.substr(delivered.size()));
+            delivered = msg.content;
+        }
+    };
+
+    common_chat_input pending;
+    size_t bytes = 0;
+    size_t limit = llama_n_ctx(ctx) - prompt.size();
+    if (params.n_predict >= 0) {
+        limit = std::min<size_t>(limit, params.n_predict);
+    }
+    for (size_t i = 0; i < limit; ++i) {
+        output.check();
+        llama_token token = common_sampler_sample(sampler, ctx, -1);
+        output.check();
+        if (llama_vocab_is_eog(vocab, token)) {
+            break;
+        }
+        common_sampler_accept(sampler, token, true);
+        bool preserved = params.sampling.preserved_tokens.count(token) != 0;
+        auto piece = common_token_to_piece(vocab, token, preserved);
+        bytes += piece.size();
+        if (bytes > 1024 * 1024) {
+            throw afsun_error("response exceeds parser limit");
+        }
+        pending.append(piece, token);
+        size_t end = afsun_utf8_prefix(pending.text);
+        if (end) {
+            emit(chat.feed(pending.substr(0, end)));
+            pending = pending.substr(end);
+        }
+        if (i + 1 < limit) {
+            decode(&token, 1);
+        }
+    }
+    if (!pending.empty()) {
+        throw afsun_error("truncated generated UTF-8");
+    }
+    emit(chat.finish());
+}
+
+int afsun_run(common_params & params) {
+    try {
+        common_log_set_verbosity_thold(LOG_LEVEL_ERROR);
+        if (!params.server_base.empty() || params.model.path.empty() || !params.image.empty() ||
+                !params.mmproj.path.empty() || !params.use_jinja || !params.enable_chat_template ||
+                params.special || !params.antiprompt.empty() || params.sampling.backend_sampling ||
+                params.sampling.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT ||
+                params.sampling.reasoning_budget_tokens >= 0) {
+            throw afsun_error("requires local text chat with Jinja, default special-token handling and no reverse prompts, schema, reasoning budget or backend sampling");
+        }
+        if (params.prompt.empty()) {
+            params.prompt = read_prompt();
+        }
+
+        params.n_parallel = 1;
+        params.warmup = false;
+        params.load_progress_callback = [](float, void *) { return !afsun_interrupted(); };
+        auto init = common_init_from_params(params);
+        auto ctx = init->context();
+        auto model = init->model();
+        if (!ctx || !model || llama_model_has_encoder(model) || !llama_model_has_decoder(model)) {
+            throw afsun_error("cannot initialize local decoder model");
+        }
+        auto vocab = llama_model_get_vocab(model);
+        auto templates = common_chat_templates_init(model, params.chat_template);
+        common_chat_templates_inputs inputs;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        inputs.enable_thinking = params.enable_reasoning != 0 && common_chat_templates_support_enable_thinking(templates.get());
+        inputs.chat_template_kwargs = params.default_template_kwargs;
+        if (!params.system_prompt.empty()) {
+            inputs.messages.emplace_back();
+            inputs.messages.back().role = "system";
+            inputs.messages.back().content = params.system_prompt;
+        }
+        inputs.messages.emplace_back();
+        inputs.messages.back().role = "user";
+        inputs.messages.back().content = params.prompt;
+        common_chat_session chat(templates.get(), vocab, inputs);
+        if (!chat.additional_stops().empty()) {
+            throw afsun_error("template requires unsupported additional stops");
+        }
+        chat.apply_sampling(params.sampling);
+        common_sampler_ptr sampler(common_sampler_init(model, params.sampling));
+        llama_tokens prompt;
+        for (const auto & part : chat.prompt().parts) {
+            auto tokens = common_tokenize(vocab, part.text, prompt.empty(), !part.is_input());
+            prompt.insert(prompt.end(), tokens.begin(), tokens.end());
+        }
+        if (!sampler || prompt.empty() || prompt.size() >= llama_n_ctx(ctx)) {
+            throw afsun_error("invalid sampler or prompt does not fit context");
+        }
+
+        afsun_output output(interrupted);
+        output.authorize(params.afsun_device, params.afsun_layout);
+        output.focus();
+        llama_set_abort_callback(ctx, [](void * data) {
+            return static_cast<afsun_output *>(data)->cancelled();
+        }, &output);
+        try {
+            generate(params, ctx, chat, sampler.get(), prompt, output);
+        } catch (...) {
+            llama_set_abort_callback(ctx, nullptr, nullptr);
+            throw;
+        }
+        llama_set_abort_callback(ctx, nullptr, nullptr);
+        output.finish();
+        return 0;
+    } catch (const afsun_error & e) {
+        fprintf(stderr, "Afsun: %s\n", e.what());
+    } catch (const std::exception &) {
+        fprintf(stderr, "Afsun: invalid protocol data or chat processing failure\n");
+    }
+    return 1;
+}

@@ -1,0 +1,109 @@
+{
+  "version": 4,
+  "configurePresets": [
+    {
+      "name": "ravi",
+      "displayName": "Ravi Linux x86_64 development",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_BUILD_WITH_INSTALL_RPATH": "ON",
+        "CMAKE_INSTALL_RPATH": "$ORIGIN",
+        "GGML_NATIVE": "OFF",
+        "GGML_BACKEND_DL": "ON",
+        "GGML_CPU_ALL_VARIANTS": "ON",
+        "GGML_CPU": "ON",
+        "GGML_SSE42": "ON",
+        "GGML_AVX": "ON",
+        "GGML_AVX2": "ON",
+        "GGML_AVX_VNNI": "ON",
+        "GGML_AVX512": "ON",
+        "GGML_AVX512_VBMI": "ON",
+        "GGML_AVX512_VNNI": "ON",
+        "GGML_AVX512_BF16": "ON",
+        "GGML_BMI2": "ON",
+        "GGML_FMA": "ON",
+        "GGML_F16C": "ON",
+        "GGML_AMX_TILE": "ON",
+        "GGML_AMX_INT8": "ON",
+        "GGML_AMX_BF16": "ON",
+        "GGML_OPENMP": "ON",
+        "GGML_BLAS": "OFF",
+        "GGML_ZENDNN": "OFF",
+        "LLAMA_AFSUN": "ON",
+        "LLAMA_BUILD_TOOLS": "ON",
+        "LLAMA_BUILD_SERVER": "ON",
+        "LLAMA_BUILD_TESTS": "ON",
+        "LLAMA_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
+      "name": "ravi-release",
+      "displayName": "Ravi Linux x86_64 release",
+      "inherits": "ravi",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "LLAMA_BUILD_TESTS": "OFF",
+        "LLAMA_BUILD_IS_DEV": "OFF",
+        "LLAMA_VERSION_SUFFIX": "-alpha.1"
+      }
+    },
+    {
+      "name": "ravi-local",
+      "displayName": "Ravi Linux x86_64 local development",
+      "inherits": "ravi",
+      "binaryDir": "${sourceDir}/build/local",
+      "cacheVariables": {
+        "GGML_NATIVE": "ON",
+        "GGML_BACKEND_DL": "OFF",
+        "GGML_CPU_ALL_VARIANTS": "OFF",
+        "GGML_SSE42": "OFF",
+        "GGML_AVX": "OFF",
+        "GGML_AVX2": "OFF",
+        "GGML_AVX_VNNI": "OFF",
+        "GGML_AVX512": "OFF",
+        "GGML_AVX512_VBMI": "OFF",
+        "GGML_AVX512_VNNI": "OFF",
+        "GGML_AVX512_BF16": "OFF",
+        "GGML_BMI2": "OFF",
+        "GGML_FMA": "OFF",
+        "GGML_F16C": "OFF",
+        "GGML_AMX_TILE": "OFF",
+        "GGML_AMX_INT8": "OFF",
+        "GGML_AMX_BF16": "OFF"
+      }
+    },
+    {
+      "name": "ravi-full",
+      "displayName": "Ravi Linux x86_64 full tests",
+      "inherits": "ravi",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "RAVI_TEST_VOCAB_FIXTURES": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "ravi",
+      "configurePreset": "ravi",
+      "configuration": "Release"
+    },
+    {
+      "name": "ravi-release",
+      "configurePreset": "ravi-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "ravi-local",
+      "configurePreset": "ravi-local",
+      "configuration": "Release"
+    },
+    {
+      "name": "ravi-full",
+      "configurePreset": "ravi-full",
+      "configuration": "Release"
+    }
+  ]
+}

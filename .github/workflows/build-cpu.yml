@@ -1,0 +1,47 @@
+name: Ravi Linux x86_64 CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ravi-ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake ninja-build g++ python3
+
+      - name: Configure and build
+        run: |
+          cmake --preset ravi
+          cmake --build --preset ravi --parallel "$(nproc)"
+
+      - name: Run CPU and Afsun regression tests
+        run: |
+          ctest --test-dir build/release \
+            -R '^test-(afsun|chat|chat-peg-parser|chat-template|chat-auto-parser|grammar-integration|sampling|unicode|grammar-parser|json-schema-to-grammar)$' \
+            --parallel 2 --timeout 600 --output-on-failure
+          build/release/bin/test-backend-ops test -b CPU -o 'RMS_NORM,SOFT_MAX,ROPE,ADD,MUL' -j 2
+
+      - name: Check CPU-only runtime package
+        run: |
+          scripts/package-ravi-runtime.sh build/release "$RUNNER_TEMP/ravi-package"
+          mkdir "$RUNNER_TEMP/ravi-extract"
+          tar -xzf "$RUNNER_TEMP/ravi-package/ravi-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/ravi-extract"
+          "$RUNNER_TEMP/ravi-extract/ravi-linux-x86_64/bin/ravi" --version
+          "$RUNNER_TEMP/ravi-extract/ravi-linux-x86_64/bin/llama-server" --help >/dev/null
