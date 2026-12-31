@@ -28,7 +28,7 @@
         "GGML_AMX_TILE": "ON",
         "GGML_AMX_INT8": "ON",
         "GGML_AMX_BF16": "ON",
-        "GGML_OPENMP": "ON",
+        "GGML_OPENMP": "OFF",
         "GGML_BLAS": "OFF",
         "GGML_ZENDNN": "OFF",
         "LLAMA_AFSUN": "ON",
@@ -76,11 +76,20 @@
     },
     {
       "name": "ravi-human",
-      "displayName": "Ravi Linux x86_64 Human compute (persistent workers)",
+      "displayName": "Ravi Linux x86_64 Human compute (legacy alias)",
       "inherits": "ravi-local",
       "binaryDir": "${sourceDir}/build/human",
       "cacheVariables": {
         "GGML_OPENMP": "OFF"
+      }
+    },
+    {
+      "name": "ravi-openmp",
+      "displayName": "Ravi Linux x86_64 optional OpenMP build",
+      "inherits": "ravi-local",
+      "binaryDir": "${sourceDir}/build/openmp",
+      "cacheVariables": {
+        "GGML_OPENMP": "ON"
       }
     },
     {
@@ -112,6 +121,11 @@
     {
       "name": "ravi-human",
       "configurePreset": "ravi-human",
+      "configuration": "Release"
+    },
+    {
+      "name": "ravi-openmp",
+      "configurePreset": "ravi-openmp",
       "configuration": "Release"
     },
     {

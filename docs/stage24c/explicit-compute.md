@@ -11,21 +11,21 @@ helpers. No inference scheduler was added.
 # Existing behavior, regardless of whether this build has OpenMP.
 ravi --compute-policy performance -m model.gguf -p "Hello"
 
-# Human-paced defaults; requires a build with GGML OpenMP disabled.
-cmake --preset ravi-human
-cmake --build build/human --target ravi
-build/human/bin/ravi --compute-policy human -m model.gguf -p "Hello"
+# Both policies are available in the standard runtime.
+ravi --compute-policy human -m model.gguf -p "Hello"
 ```
 
 `performance` is the default and preserves the existing build backend and
-thread wait defaults. In the standard `ravi` and `ravi-local` presets,
-`GGML_OPENMP=ON`; the policy does not switch those binaries at runtime.
-`human` is rejected by an OpenMP build with an explanation that points to
-`-DGGML_OPENMP=OFF` and `--preset ravi-human`. The `ravi-human` preset
-inherits the local Linux x86_64 CPU setup, uses a separate `build/human`
-directory, and changes only `GGML_OPENMP` to `OFF`.
+thread wait defaults. In the current standard `ravi`, `ravi-release`, and
+`ravi-local` presets, `GGML_OPENMP=OFF`, so both policies use the persistent
+GGML worker implementation in one executable. This is a Stage 25C build
+decision; the Stage 24 measurements below retain their original backend
+labels and results. `ravi-openmp` is an optional development preset. It
+supports `performance`; `human` is rejected with an explanation that points
+to the standard non-OpenMP runtime. `ravi-human` remains as a compatibility
+alias for the standard local configuration.
 
-On a non-OpenMP build, `human` sets unset `--poll` and `--poll-batch` values
+On the standard non-OpenMP build, `human` sets unset `--poll` and `--poll-batch` values
 to zero. In the existing GGML worker implementation, zero polling goes
 directly to the blocking work wait. It does not add a worker pool or scheduler.
 Explicit poll values take precedence over the policy defaults and are

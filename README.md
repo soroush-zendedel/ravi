@@ -24,6 +24,11 @@ Running `ravi` in an interactive terminal opens the keyboard-driven TUI.
 Use Up/Down or Tab, Enter, Escape, and Ctrl+C to navigate. `ravi tui` opens it
 explicitly; redirected and parameterized invocations keep the CLI behavior.
 See the [configuration and TUI guide](docs/stage25/configuration-manager.md).
+The standard executable offers both Performance and Human compute policies
+through the same persistent-worker backend. Human uses blocking worker waits
+by default; Performance retains that backend's normal defaults. This provides
+predictable CPU execution and efficient waiting through one user-facing
+runtime, without claiming the same throughput as the previous OpenMP build.
 
 Ravi can discover local GGUF files and save reusable inference profiles. For
 example, use `ravi models add-dir ~/models`, then
@@ -33,6 +38,8 @@ explicit CLI arguments and supported environment variables. Profiles are
 opt-in, so older CLI invocations keep their existing output behavior. See the
 [configuration manager guide](docs/stage25/configuration-manager.md) for
 commands, storage, and compute-policy requirements.
+See [One Ravi](docs/stage25c/unified-cpu-runtime.md) for the standard and
+optional OpenMP build distinction and the focused policy comparison.
 
 Ravi consumes prepared GGUF models. Conversion, quantization, adapter export, and other model preparation use external tools and are outside Ravi. See [model inputs](docs/models.md).
 
