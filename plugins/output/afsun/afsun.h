@@ -4,6 +4,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 class common_json;
 
@@ -61,6 +62,7 @@ public:
     afsun_output & operator=(const afsun_output &) = delete;
 
     void authorize(const std::string & device, const std::string & layout);
+    void require_producer_controls(bool required) noexcept { producer_controls_required = required; }
     void focus();
     // CPU callback: service control without blocking or aborting on pause.
     // Called synchronously by CPU worker 0; never concurrently with the producer.
@@ -68,6 +70,9 @@ public:
     afsun_failure_kind failure_kind() const noexcept { return failure_kind_; }
     // Safe producer boundary: retain generation state and wait while paused.
     void check();
+    void wait_for_event();
+    bool operator_paused() const noexcept { return paused; }
+    std::vector<int> take_tolerance_directions();
     void write(const std::string & text);
     void finish();
 
@@ -81,6 +86,9 @@ private:
     std::string failure;
     afsun_failure_kind failure_kind_ = afsun_failure_kind::protocol_rejection;
     bool negotiated = false;
+    bool producer_controls_required = false;
+    bool producer_controls_negotiated = false;
+    std::vector<int> tolerance_directions;
     bool paused = false;
     bool probing = false;
     clock::time_point next_probe{};

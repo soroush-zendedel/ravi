@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <algorithm>
 #include <string>
 #include <cmath>
 #include <vector>
@@ -37,6 +38,10 @@ struct common_sampler;
 
 inline bool common_hesitation_exceeds_tolerance(float uncertainty, float tolerance) {
     return std::isfinite(uncertainty) && uncertainty > tolerance;
+}
+
+inline float common_hesitation_adjust_tolerance(float tolerance, int direction) {
+    return std::clamp(tolerance + (direction > 0 ? 0.05f : -0.05f), 0.0f, 1.0f);
 }
 
 // llama_sampler API overloads

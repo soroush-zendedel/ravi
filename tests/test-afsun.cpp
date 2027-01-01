@@ -166,7 +166,7 @@ struct endpoint {
         require(send(fd, data.data(), data.size(), MSG_NOSIGNAL) == (ssize_t) data.size());
     }
 
-    void start(bool overrides = false, bool features = true, bool pending = true) {
+    void start(bool overrides = false, bool features = true, bool pending = true, bool producer = false) {
         pollfd p{listener, POLLIN, 0};
         require(poll(&p, 1, 15000) == 1);
         fd = accept(listener, nullptr, nullptr);
@@ -174,7 +174,8 @@ struct endpoint {
         require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
         json expected = {{"v", 1}, {"op", "open"}, {"capability", "text"}};
         if (features) {
-            expected["features"] = std::vector<std::string>{"pause_resume"};
+            expected["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls"}
+                                             : std::vector<std::string>{"pause_resume"};
         }
         if (overrides) {
             expected["device"] = "mock";
@@ -186,12 +187,13 @@ struct endpoint {
         send_line("\"ok\":true,\"pending\":\"manual\"}\n");
     }
 
-    void grant(bool fa = false, bool negotiated = false, bool probe = false, bool paused = false) {
+    void grant(bool fa = false, bool negotiated = false, bool probe = false, bool paused = false, bool producer = false) {
         json reply = {{"v", 1}, {"ok", true}, {"session", "token"}, {"layout", fa ? "fa" : "us"},
                       {"capabilities", std::vector<std::string>{"text"}}, {"max_chars", 64},
                       {"max_in_flight", 1}, {"max_line_bytes", 2048}};
         if (negotiated) {
-            reply["features"] = std::vector<std::string>{"pause_resume"};
+            reply["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls"}
+                                          : std::vector<std::string>{"pause_resume"};
             reply["state"] = paused ? "paused" : "running";
         }
         if (probe) { reply.erase("session"); }
@@ -417,6 +419,99 @@ static void negotiation() {
         require(client.get() == (test == "fallback" ? "success" : test == "denied" ? "denied" : "invalid_request"));
         pollfd p{peer.listener, POLLIN, 0};
         require(poll(&p, 1, 0) == 0); // no further authorization attempts
+    }
+}
+
+static void producer_controls() {
+    {
+        printf("producer controls unsupported negotiation\n");
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.require_producer_controls(true);
+            try {
+                out.authorize("", "");
+                return std::string("unexpected success");
+            } catch (const afsun_error & e) { return std::string(e.what()); }
+        });
+        peer.start(false, true, false, true);
+        peer.error("invalid_request");
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get().find("required pause/resume and producer_controls") != std::string::npos);
+        pollfd p{peer.listener, POLLIN, 0};
+        require(poll(&p, 1, 0) == 0); // required controls never fall back to keyboard output
+    }
+    {
+        printf("producer controls event and operator pause\n");
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        std::promise<void> authorized;
+        auto authorized_future = authorized.get_future();
+        std::promise<void> control_seen;
+        auto control_seen_future = control_seen.get_future();
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.require_producer_controls(true);
+            out.authorize("", "");
+            authorized.set_value();
+            out.wait_for_event();
+            auto directions = out.take_tolerance_directions();
+            require(directions == std::vector<int>{1});
+            require(out.operator_paused());
+            control_seen.set_value();
+            out.wait_for_event();
+            require(!out.operator_paused());
+            return std::string("success");
+        });
+        peer.start(false, true, true, true);
+        peer.grant(false, true, false, false, true);
+        require(authorized_future.wait_for(seconds(3)) == std::future_status::ready);
+        peer.state(true);
+        peer.send_line(json({{"v", 1}, {"ok", true}, {"event", "producer_control"},
+            {"control", {{"type", "inference_tolerance"}, {"direction", "up"}}}}).dump() + "\n");
+        require(control_seen_future.wait_for(seconds(3)) == std::future_status::ready);
+        peer.state(false);
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get() == "success");
+    }
+    for (auto mode : {"revoked", "interrupted", "disconnected"}) {
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        std::promise<void> authorized;
+        auto authorized_future = authorized.get_future();
+        std::promise<void> waiting;
+        auto waiting_future = waiting.get_future();
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.require_producer_controls(true);
+            try {
+                out.authorize("", "");
+                authorized.set_value();
+                out.wait_for_event();
+                waiting.set_value();
+                out.wait_for_event(); // no output chunk is outstanding
+                return std::string("unexpected success");
+            } catch (const afsun_error & e) { return std::string(e.what()); }
+        });
+        peer.start(false, true, true, true);
+        peer.grant(false, true, false, false, true);
+        require(authorized_future.wait_for(seconds(3)) == std::future_status::ready);
+        peer.state(true);
+        require(waiting_future.wait_for(seconds(3)) == std::future_status::ready);
+        if (std::string(mode) == "revoked") {
+            peer.error("authorization_revoked");
+        } else if (std::string(mode) == "interrupted") {
+            interrupted.store(true);
+        } else {
+            shutdown(peer.fd, SHUT_RDWR);
+        }
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        const auto error = client.get();
+        require(error != "unexpected success");
+        if (std::string(mode) == "revoked") require(error == "authorization_revoked");
+        if (std::string(mode) == "interrupted") require(error == "interrupted");
+        if (std::string(mode) == "disconnected") require(error == "session disconnected");
     }
 }
 
@@ -1124,6 +1219,7 @@ int main(int argc, char ** argv) try {
         arguments();
         protocol();
         negotiation();
+        producer_controls();
         pause_boundaries();
         pause_deadlines();
     } else if (argc == 4 && std::string(argv[1]) == "--producer-owner-profile") {

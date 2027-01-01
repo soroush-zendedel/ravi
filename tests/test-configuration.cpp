@@ -173,7 +173,10 @@ int main() {
     common_params unsupported_pause_params;
     assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "pause"}, unsupported_pause_params));
     common_params afsun_pause_params;
-    assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--output", "afsun", "--hesitation", "pause"}, afsun_pause_params));
+    const bool afsun_pause_ok = parse_args({"ravi", "--offline", "-m", "model.gguf", "--output", "afsun",
+        "--compute-policy", "human", "--hesitation", "pause"}, afsun_pause_params);
+    assert(afsun_pause_ok == !common_compute_backend_uses_openmp());
+    if (afsun_pause_ok) assert(afsun_pause_params.sampling.hesitation == "pause");
     common_params invalid_hesitation_params;
     assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "stop", "--hesitation-tolerance", "1.01"}, invalid_hesitation_params));
 

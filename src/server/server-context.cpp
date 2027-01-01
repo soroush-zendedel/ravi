@@ -2188,13 +2188,13 @@ private:
             for (ssize_t i = 0; i < count; ++i) {
                 const char command = commands[i];
                 if (command == '+') {
-                    const float tolerance = std::min(1.0f, common_sampler_hesitation_tolerance(sampler) + 0.05f);
+                    const float tolerance = common_hesitation_adjust_tolerance(common_sampler_hesitation_tolerance(sampler), 1);
                     common_sampler_set_hesitation_tolerance(sampler, tolerance);
                     if (slot.task->params.sampling.hesitation_active_tolerance) {
                         slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);
                     }
                 } else if (command == '-') {
-                    const float tolerance = std::max(0.0f, common_sampler_hesitation_tolerance(sampler) - 0.05f);
+                    const float tolerance = common_hesitation_adjust_tolerance(common_sampler_hesitation_tolerance(sampler), -1);
                     common_sampler_set_hesitation_tolerance(sampler, tolerance);
                     if (slot.task->params.sampling.hesitation_active_tolerance) {
                         slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);

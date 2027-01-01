@@ -233,6 +233,17 @@ bool afsun_output::control(const json & reply) {
         fail(identifier(error) ? error : "request denied", kind);
     }
     if (reply.contains("event")) {
+        if (reply.at("event") == "producer_control") {
+            if (!producer_controls_negotiated || reply.size() != 4 || !reply.contains("control") ||
+                    !reply.at("control").is_object() || reply.at("control").size() != 2 ||
+                    !reply.at("control").contains("type") || reply.at("control").at("type") != "inference_tolerance" ||
+                    !reply.at("control").contains("direction") ||
+                    (reply.at("control").at("direction") != "up" && reply.at("control").at("direction") != "down")) {
+                fail("invalid producer control");
+            }
+            tolerance_directions.push_back(reply.at("control").at("direction") == "up" ? 1 : -1);
+            return true;
+        }
         if (!negotiated || reply.size() != 4 || reply.at("event") != "session_state" ||
                 !reply.contains("state") || (reply.at("state") != "paused" && reply.at("state") != "running")) {
             fail("invalid session state");
@@ -251,7 +262,9 @@ bool afsun_output::control(const json & reply) {
         if (!negotiated || !probing || reply.contains("session") || reply.contains("accepted") ||
                 reply.contains("complete") || reply.contains("closed") ||
                 reply.at("capabilities") != std::vector<std::string>{"text"} ||
-                !reply.contains("features") || reply.at("features") != std::vector<std::string>{"pause_resume"} ||
+                !reply.contains("features") || reply.at("features") != (producer_controls_required
+                    ? std::vector<std::string>{"pause_resume", "producer_controls"}
+                    : std::vector<std::string>{"pause_resume"}) ||
                 !count_is(reply, "max_chars", max_chars) || !count_is(reply, "max_line_bytes", max_line) ||
                 !count_is(reply, "max_in_flight", 1) || !reply.contains("state") ||
                 reply.at("state") != (paused ? "paused" : "running")) {
@@ -261,6 +274,24 @@ bool afsun_output::control(const json & reply) {
         return true;
     }
     return false;
+}
+
+std::vector<int> afsun_output::take_tolerance_directions() {
+    std::vector<int> result;
+    result.swap(tolerance_directions);
+    return result;
+}
+
+void afsun_output::wait_for_event() {
+    const size_t before_controls = tolerance_directions.size();
+    const bool before_paused = paused;
+    service();
+    if (tolerance_directions.size() != before_controls || paused != before_paused) {
+        return;
+    }
+    if (!failure.empty()) fail(failure, failure_kind_);
+    ready(wakeup(clock::time_point::max()));
+    service();
 }
 
 void afsun_output::liveness() {
@@ -332,8 +363,10 @@ json afsun_output::receive(int timeout, bool completion) {
 }
 
 void afsun_output::authorize(const std::string & device, const std::string & layout) {
+    std::vector<std::string> requested_features{"pause_resume"};
+    if (producer_controls_required) requested_features.push_back("producer_controls");
     json request = {{"v", 1}, {"op", "open"}, {"capability", "text"},
-                    {"features", std::vector<std::string>{"pause_resume"}}};
+                    {"features", requested_features}};
     if (!device.empty()) {
         request["device"] = device;
     }
@@ -351,6 +384,9 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
     // Only this exact first response permits a single fresh legacy connection.
     // No pending approval, grant or text can have been observed or replayed.
     if (pending == json({{"v", 1}, {"ok", false}, {"error", "invalid_request"}})) {
+        if (producer_controls_required) {
+            fail("Afsun does not support required pause/resume and producer_controls capabilities");
+        }
         if (!buffer.empty()) {
             fail("unexpected data after negotiation rejection");
         }
@@ -380,12 +416,15 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
         fail("unexpected text grant");
     }
     if (grant.contains("features")) {
-        if (grant.at("features") != std::vector<std::string>{"pause_resume"} ||
+        if (grant.at("features") != requested_features ||
                 !request.contains("features") || !grant.contains("state") || grant.at("state") != "running") {
-            fail("invalid pause/resume grant");
+            fail("Afsun did not grant the requested session controls");
         }
         negotiated = true;
+        producer_controls_negotiated = producer_controls_required;
         next_probe = clock::now() + seconds(15);
+    } else if (producer_controls_required) {
+        fail("Afsun did not negotiate required producer_controls capability");
     }
     fprintf(stderr, "Afsun %s mode.\n", negotiated ? "pause/resume" : "legacy");
     fprintf(stderr, "Afsun authorized layout %s. Focus an empty editor within eight seconds.\n", selected.c_str());

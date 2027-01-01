@@ -1381,9 +1381,6 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             if (!ctx_arg.params.server_base.empty()) {
                 throw std::invalid_argument("hesitation requires Ravi's managed local inference runtime, not --server-base");
             }
-            if (ctx_arg.params.sampling.hesitation == "pause" && ctx_arg.params.output_afsun) {
-                throw std::invalid_argument("hesitation pause is supported only by terminal output; Afsun resume controls are not available yet");
-            }
             if (ctx_arg.params.sampling.hesitation == "pause" &&
                     (ctx_arg.params.compute.policy != common_compute_policy::human ||
                      ctx_arg.params.compute.decode.poll != 0 || ctx_arg.params.compute.prefill.poll != 0)) {
@@ -1631,7 +1628,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ));
     add_opt(common_arg(
         {"--hesitation"}, "off|observe|stop|pause",
-        "observe uncertainty, stop above tolerance, or wait for an interactive terminal adjustment (default: off)",
+        "observe uncertainty, stop above tolerance, or pause for terminal or authorized Afsun tolerance control (default: off)",
         [](common_params & params, const std::string & value) {
             if (value != "off" && value != "observe" && value != "stop" && value != "pause") {
                 throw std::invalid_argument("--hesitation must be off, observe, stop, or pause");
