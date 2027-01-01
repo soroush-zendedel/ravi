@@ -115,4 +115,13 @@ Approve the displayed device, layout and code in Afsun, then focus an empty edit
 
 For a local exact-token check, set `RAVI_AFSUN_TRACE_TOKEN_IDS=1` for one automatic and one manual run with identical prompt, seed and sampling settings; compare the `AFSUN_TOKEN_ID` lines. Token IDs go to stderr only when this variable is explicitly enabled. `RAVI_AFSUN_TRACE=1` remains the separate content-free state and backpressure trace.
 
-The focused adapter tests cover mock negotiation, complete and partial capability grants, no legacy fallback in manual mode, a token-step request during status acknowledgement, status disposition and bounded tolerance updates. The local Qwen2.5-0.5B check matched all 12 IDs for seed 42 and the prompt above. A one-second manual wait used 0 process CPU ticks; `/proc` reported 100 ticks per second, so this measurement resolves only 10 ms increments. Physical device, layout, focus and typing behavior still require the joint owner check above.
+The focused adapter tests cover mock negotiation, complete and partial capability grants, no legacy fallback in manual mode, a token-step request during status acknowledgement, status disposition and bounded tolerance updates. The local Qwen2.5-0.5B check matched all 12 IDs for seed 42 and the prompt above. A one-second manual wait used 0 process CPU ticks; `/proc` reported 100 ticks per second, so this measurement resolves only 10 ms increments. The owner-reported physical observations below are separate from these focused checks.
+
+### Owner-reported physical observations
+
+The owner reports that physical dial stepping works, generation stops at the
+configured hesitation threshold, increasing tolerance clears the hesitation
+blocker, and Ravi still waits for a fresh manual generation permit. These are
+owner-reported observations, separate from the mock token-ID and process-tick
+measurements above. No physical disconnect, rapid-spin or extended-idle
+validation is claimed here.
