@@ -77,6 +77,12 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// Hold the current row without advancing the chain. No intervening decode
+// or sampler mutation other than tolerance adjustment is permitted.
+enum class common_sampling_state { ready, paused, stopped, invalid };
+common_sampling_state common_sampler_prepare(common_sampler * gsmpl, llama_context * ctx, int idx);
+llama_token common_sampler_sample_prepared(common_sampler * gsmpl, llama_context * ctx, int idx, bool grammar_first = false);
+
 // Optional pre-sampling uncertainty gate. The score is 1 - max probability
 // under a unit-temperature softmax of the raw logits.
 void common_sampler_set_hesitation(struct common_sampler * gsmpl, const std::string & mode, float tolerance);

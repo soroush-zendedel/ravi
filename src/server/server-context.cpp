@@ -20,6 +20,7 @@
 #include "../../src/inference/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
+#include "manual-step.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -1362,6 +1363,12 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        if (params_base.manual_generation && (!params_base.manual_step || llama_model_has_encoder(model_tgt) ||
+                !llama_model_has_decoder(model_tgt) || mctx || params_base.n_parallel != 1)) {
+            SRV_ERR("%s", "manual generation requires one managed text decoder slot\n");
+            return false;
+        }
+
         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
         if (is_enc_dec && params_base.n_parallel != 1) {
             SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
@@ -1594,6 +1601,7 @@ private:
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
+                if (params_base.manual_step) params_base.manual_step->end();
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
@@ -2098,6 +2106,7 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
+        if (params_base.manual_step) params_base.manual_step->begin_turn();
         slot.task = std::make_unique<const server_task>(std::move(task));
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
@@ -2137,89 +2146,91 @@ private:
         return true;
     }
 
-    bool wait_for_hesitation_resume(server_slot & slot, int tok_idx, llama_token & token) {
-        common_sampler * sampler = slot.smpl.get();
-        bool user_paused = false;
-        const auto report = [&]() {
-            const float score = common_sampler_hesitation_score(sampler);
-            const float tolerance = common_sampler_hesitation_tolerance(sampler);
-            const bool uncertainty_blocks = !common_sampler_hesitation_pending_permitted(sampler);
-            fprintf(stderr,
-                    "\nPause reason: %s%s. Uncertainty %.6f; active tolerance %.6f; minimum to continue %.6f. "
-                    "Press + or - then Enter to adjust, p then Enter to toggle a separate user pause, or q then Enter to cancel.\n",
-                    uncertainty_blocks ? "token uncertainty" : "user pause",
-                    uncertainty_blocks && user_paused ? " plus user pause" : "",
-                    score, tolerance, score);
-            fflush(stderr);
+    // Single stdin reader for Stage 26 Pause and manual stepping. At a busy
+    // boundary only apply controls, never bank input for the next row.
+    bool terminal_controls(server_slot & slot, bool before_selection) {
+        auto * step = params_base.manual_step;
+        auto * sampler = slot.smpl.get();
+        const auto & settings = slot.task->params.sampling;
+        const bool adjustable = settings.hesitation == "pause";
+        auto uncertain = [&]() {
+            return before_selection && adjustable && !common_sampler_hesitation_pending_permitted(sampler);
         };
-        report();
+        auto cancel = [&]() {
+            if (step) step->cancelled = true;
+            if (settings.hesitation_cancel) settings.hesitation_cancel->store(true);
+            send_error(slot, "terminal generation cancelled", ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
+        };
 
-        while (!common_sampler_hesitation_pending_permitted(sampler) || user_paused) {
-            if (slot.task->params.sampling.hesitation_cancel &&
-                    slot.task->params.sampling.hesitation_cancel->load(std::memory_order_relaxed)) {
-                send_error(slot, "session cancelled during hesitation pause", ERROR_TYPE_SERVER);
-                slot.release();
-                return false;
-            }
-
+        bool paused = step && step->paused();
+        bool waiting = false;
+        uint64_t ready_id = 0;
+        bool discarded = false;
+        for (;;) {
             pollfd input{STDIN_FILENO, POLLIN, 0};
-            const int ready = ::poll(&input, 1, 250);
-            if (ready < 0) {
-                if (errno == EINTR) continue;
-                send_error(slot, "terminal control input failed during hesitation pause", ERROR_TYPE_SERVER);
-                slot.release();
-                return false;
+            // Drain typeahead before advertising a new opportunity and again
+            // after a step so that pause or cancellation in the same burst wins.
+            const int rc = ::poll(&input, 1, waiting ? 250 : 0);
+            if ((step && step->cancelled) || (settings.hesitation_cancel && settings.hesitation_cancel->load())) {
+                return cancel();
             }
-            if (ready == 0) continue;
-            if (input.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                send_error(slot, "terminal control input closed during hesitation pause", ERROR_TYPE_SERVER);
-                slot.release();
-                return false;
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc < 0 || (input.revents & (POLLERR | POLLHUP | POLLNVAL))) return cancel();
+            if (rc == 0) {
+                if (waiting) continue;
+                if (discarded) {
+                    fprintf(stderr, "Manual | step discarded\n");
+                    discarded = false;
+                }
+                if (!paused && !uncertain() && (!step || !before_selection)) return true;
+                if (step) {
+                    step->update_blockers(paused, uncertain());
+                    if (step->try_consume()) return true;
+                    ready_id = before_selection ? step->arm() : 0;
+                    const char * status = paused ? (uncertain() ? "operator paused + waiting for tolerance" : "operator paused")
+                                                 : (uncertain() ? "waiting for tolerance" : "waiting for step");
+                    fprintf(stderr, "\nManual | generated tokens: %" PRIu64 " | %s", step->committed.load(), status);
+                    if (adjustable && before_selection) {
+                        fprintf(stderr, " | uncertainty %.6f | tolerance %.6f",
+                                common_sampler_hesitation_score(sampler), common_sampler_hesitation_tolerance(sampler));
+                    }
+                    fprintf(stderr, "\n");
+                } else {
+                    const float score = common_sampler_hesitation_score(sampler);
+                    fprintf(stderr,
+                            "\nPause reason: %s%s. Uncertainty %.6f; active tolerance %.6f; minimum to continue %.6f. "
+                            "Press + or - then Enter to adjust, p then Enter to toggle a separate user pause, or q then Enter to cancel.\n",
+                            uncertain() ? "token uncertainty" : "user pause", uncertain() && paused ? " plus user pause" : "",
+                            score, common_sampler_hesitation_tolerance(sampler), score);
+                }
+                fflush(stderr);
+                waiting = true;
+                continue;
             }
 
             char commands[64];
             const ssize_t count = ::read(STDIN_FILENO, commands, sizeof(commands));
-            if (count < 0) {
-                if (errno == EINTR) continue;
-                send_error(slot, "cannot read hesitation pause control", ERROR_TYPE_SERVER);
-                slot.release();
-                return false;
-            }
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return cancel();
+            waiting = false;
             for (ssize_t i = 0; i < count; ++i) {
                 const char command = commands[i];
-                if (command == '+') {
-                    const float tolerance = common_hesitation_adjust_tolerance(common_sampler_hesitation_tolerance(sampler), 1);
+                if (command == 'q' || command == 'Q' || command == '\x03' || command == '\x04') return cancel();
+                if (adjustable && (command == '+' || command == '-')) {
+                    const float tolerance = common_hesitation_adjust_tolerance(
+                            common_sampler_hesitation_tolerance(sampler), command == '+' ? 1 : -1);
                     common_sampler_set_hesitation_tolerance(sampler, tolerance);
-                    if (slot.task->params.sampling.hesitation_active_tolerance) {
-                        slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);
-                    }
-                } else if (command == '-') {
-                    const float tolerance = common_hesitation_adjust_tolerance(common_sampler_hesitation_tolerance(sampler), -1);
-                    common_sampler_set_hesitation_tolerance(sampler, tolerance);
-                    if (slot.task->params.sampling.hesitation_active_tolerance) {
-                        slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);
-                    }
+                    if (settings.hesitation_active_tolerance) settings.hesitation_active_tolerance->store(tolerance);
                 } else if (command == 'p' || command == 'P') {
-                    user_paused = !user_paused;
-                } else if (command == 'q' || command == 'Q' || command == '\x03') {
-                    if (slot.task->params.sampling.hesitation_cancel) {
-                        slot.task->params.sampling.hesitation_cancel->store(true, std::memory_order_relaxed);
-                    }
-                    send_error(slot, "session cancelled during hesitation pause", ERROR_TYPE_SERVER);
-                    slot.release();
-                    return false;
+                    paused = !paused;
+                } else if (step && (command == '\n' || command == '\r' || command == ' ')) {
+                    if (!step->offer(ready_id)) discarded = true;
                 }
+                if (step && step->update_blockers(paused, uncertain())) discarded = true;
             }
-            report();
         }
-
-        token = common_sampler_hesitation_resume_pending(sampler, slot.ctx_tgt, tok_idx);
-        if (token == LLAMA_TOKEN_NULL) {
-            send_error(slot, "pending token distribution could not resume after hesitation pause", ERROR_TYPE_SERVER);
-            slot.release();
-            return false;
-        }
-        return true;
     }
 
     bool process_token(completion_token_output & result, server_slot & slot) {
@@ -3952,6 +3963,8 @@ private:
                 return; // waiting for audio, or the stream ended
             }
 
+            if (params_base.manual_step && !terminal_controls(slot, false)) return;
+
             // check if we can batch this slot with the previous one
             if (!slot_batched) {
                 slot_batched = &slot;
@@ -4956,23 +4969,24 @@ private:
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
 
-            llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            auto * step = params_base.manual_step;
+            if (step && !terminal_controls(slot, false)) return;
+            if (step && (!slot.has_budget() || slot.prompt.n_tokens() >= slot.n_ctx)) {
+                slot.stop = STOP_TYPE_LIMIT;
+                slot.has_next_token = false;
+                send_final_response(slot);
+                slot.release();
+                return;
             }
 
-            if ((slot.task->params.sampling.hesitation == "stop" || slot.task->params.sampling.hesitation == "pause") &&
-                    common_sampler_hesitation_invalid(slot.smpl.get())) {
+            auto * sampler = slot.smpl.get();
+            const auto state = common_sampler_prepare(sampler, slot.ctx_tgt, tok_idx);
+            if (state == common_sampling_state::invalid) {
                 send_error(slot, "hesitation uncertainty requires finite raw logits; disable backend sampling", ERROR_TYPE_INVALID_REQUEST);
                 slot.release();
                 return;
             }
-            if (common_sampler_hesitation_paused(slot.smpl.get()) &&
-                    !wait_for_hesitation_resume(slot, tok_idx, id)) {
-                return;
-            }
-            if (common_sampler_hesitation_stopped(slot.smpl.get())) {
+            if (state == common_sampling_state::stopped) {
                 slot.stop = STOP_TYPE_TOKEN_UNCERTAINTY;
                 slot.has_next_token = false;
                 slot.print_timings();
@@ -4980,10 +4994,23 @@ private:
                 slot.release();
                 return;
             }
+            if ((step || state == common_sampling_state::paused) && !terminal_controls(slot, true)) return;
+            llama_token id;
+            {
+                scoped_timer timer(t_sampl, n_sampl);
+                id = common_sampler_sample_prepared(sampler, slot.ctx_tgt, tok_idx);
+            }
+            if (id == LLAMA_TOKEN_NULL) {
+                send_error(slot, "pending token distribution could not resume", ERROR_TYPE_SERVER);
+                slot.release();
+                return;
+            }
+            if (step && !terminal_controls(slot, false)) return;
 
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+            if (step) step->record_commit(llama_vocab_is_eog(vocab, id));
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();

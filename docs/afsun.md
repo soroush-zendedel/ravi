@@ -55,9 +55,10 @@ initial `running` state. No new CLI flag is needed. A grant without features
 continues in legacy mode, with no asynchronous state or liveness messages.
 
 Published Afsun v0.2.0-beta.3 negotiates pause support through the grant.
-Published Afsun v0.3.0-beta.1 is required by Ravi v0.4.0-alpha.1's coordinated
-release workflow and adds the producer status and tolerance-control feedback
-used by Afsun hesitation. Older daemons remain compatible with supported
+Published Afsun v0.3.0-beta.1 adds the producer status and tolerance-control
+feedback used by Afsun hesitation. Published Afsun v0.4.0-beta.1 is required
+by Ravi v0.5.0-alpha.1's coordinated release workflow and adds native manual
+generation support. Older daemons remain compatible with supported
 legacy modes: optional producer status is used only when granted, and Pause
 requires producer controls to be explicitly granted.
 Published Afsun v0.2.0-beta.2 rejects the open feature field. Only an exact

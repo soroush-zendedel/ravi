@@ -136,8 +136,11 @@ struct common_sampler {
     float hesitation_last = 0.0f;
     float hesitation_max = 0.0f;
     size_t hesitation_scored = 0;
+    llama_context * prepared_ctx = nullptr;
+    int prepared_idx = 0;
 
     void reset() {
+        prepared_ctx = nullptr;
         prev.clear();
 
         llama_sampler_reset(chain);
@@ -594,6 +597,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     llama_sampler_copy(src->rbudget, dst->rbudget);
     llama_sampler_copy(src->chain,   dst->chain);
 
+    dst->prepared_ctx = nullptr;
     dst->params     = src->params;
     dst->prev       = src->prev;
     dst->cur        = src->cur;
@@ -734,25 +738,44 @@ static llama_token common_sampler_sample_current(struct common_sampler * gsmpl, 
     return id;
 }
 
-llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+common_sampling_state common_sampler_prepare(common_sampler * gsmpl, llama_context * ctx, int idx) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
 
     gsmpl->set_logits(ctx, idx);
+    gsmpl->prepared_ctx = nullptr;
 
     if (gsmpl->hesitation_enabled && gsmpl->hesitation_last_valid &&
             common_hesitation_exceeds_tolerance(gsmpl->hesitation_last, gsmpl->hesitation_tolerance)) {
         gsmpl->hesitation_stopped = gsmpl->hesitation_stop;
         gsmpl->hesitation_paused = gsmpl->hesitation_pause_mode;
-        if (gsmpl->hesitation_stop || gsmpl->hesitation_pause_mode) return LLAMA_TOKEN_NULL;
+        if (gsmpl->hesitation_stop) return common_sampling_state::stopped;
     } else if (gsmpl->hesitation_enabled && gsmpl->hesitation_invalid &&
                (gsmpl->hesitation_stop || gsmpl->hesitation_pause_mode)) {
-        return LLAMA_TOKEN_NULL;
+        return common_sampling_state::invalid;
     }
 
+    gsmpl->prepared_ctx = ctx;
+    gsmpl->prepared_idx = idx;
+    return gsmpl->hesitation_paused ? common_sampling_state::paused : common_sampling_state::ready;
+}
+
+llama_token common_sampler_sample_prepared(common_sampler * gsmpl, llama_context * ctx, int idx, bool grammar_first) {
+    if (!gsmpl->prepared_ctx || gsmpl->prepared_ctx != ctx || gsmpl->prepared_idx != idx ||
+            (gsmpl->hesitation_pause_mode && !common_sampler_hesitation_pending_permitted(gsmpl))) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto tm = gsmpl->tm();
+    gsmpl->prepared_ctx = nullptr;
+    gsmpl->hesitation_paused = false;
     return common_sampler_sample_current(gsmpl, ctx, idx, grammar_first);
+}
+
+llama_token common_sampler_sample(common_sampler * gsmpl, llama_context * ctx, int idx, bool grammar_first) {
+    if (common_sampler_prepare(gsmpl, ctx, idx) != common_sampling_state::ready) return LLAMA_TOKEN_NULL;
+    return common_sampler_sample_prepared(gsmpl, ctx, idx, grammar_first);
 }
 
 void common_sampler_set_hesitation(struct common_sampler * gsmpl, const std::string & mode, float tolerance) {
@@ -808,9 +831,7 @@ llama_token common_sampler_hesitation_resume_pending(struct common_sampler * gsm
     if (!gsmpl->hesitation_paused || !common_sampler_hesitation_pending_permitted(gsmpl)) {
         return LLAMA_TOKEN_NULL;
     }
-    const auto tm = gsmpl->tm();
-    gsmpl->hesitation_paused = false;
-    return common_sampler_sample_current(gsmpl, ctx, idx, grammar_first);
+    return common_sampler_sample_prepared(gsmpl, ctx, idx, grammar_first);
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {

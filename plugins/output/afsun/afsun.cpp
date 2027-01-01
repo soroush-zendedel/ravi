@@ -240,14 +240,26 @@ bool afsun_output::control(const json & reply) {
     }
     if (reply.contains("event")) {
         if (reply.at("event") == "producer_control") {
-            if (!producer_controls_negotiated || reply.size() != 4 || !reply.contains("control") ||
-                    !reply.at("control").is_object() || reply.at("control").size() != 2 ||
-                    !reply.at("control").contains("type") || reply.at("control").at("type") != "inference_tolerance" ||
-                    !reply.at("control").contains("direction") ||
-                    (reply.at("control").at("direction") != "up" && reply.at("control").at("direction") != "down")) {
+            if (!producer_controls_negotiated || reply.size() != 4 || !reply.contains("control") || !reply.at("control").is_object()) {
                 fail("invalid producer control");
             }
-            tolerance_directions.push_back(reply.at("control").at("direction") == "up" ? 1 : -1);
+            const auto & c = reply.at("control");
+            if (c.contains("type") && c.at("type") == "inference_tolerance" && c.size() == 2 && c.contains("direction") &&
+                    (c.at("direction") == "up" || c.at("direction") == "down")) {
+                const float before = static_cast<float>(control_tolerance);
+                const float delta = c.at("direction") == "up" ? 0.05f : -0.05f;
+                control_tolerance = std::clamp(before + delta, 0.0f, 1.0f);
+                const bool was_blocked = control_uncertainty && *control_uncertainty > before;
+                const bool is_blocked = control_uncertainty && *control_uncertainty > control_tolerance;
+                tolerance_blocking_edge = tolerance_blocking_edge || was_blocked != is_blocked;
+                tolerance_changed = tolerance_changed || before != control_tolerance;
+            } else if (manual_step_negotiated && c.size() == 2 && c.contains("type") && c.at("type") == "token_step" &&
+                       c.contains("ready_id") && c.at("ready_id").is_number_integer() && c.at("ready_id").get<uint64_t>() > 0) {
+                const uint64_t id = c.at("ready_id").get<uint64_t>();
+                if (staged_token_step == 0) staged_token_step = id;
+            } else {
+                fail("invalid producer control");
+            }
             return true;
         }
         if (!negotiated || reply.size() != 4 || reply.at("event") != "session_state" ||
@@ -255,6 +267,9 @@ bool afsun_output::control(const json & reply) {
             fail("invalid session state");
         }
         bool next = reply.at("state") == "paused";
+        pause_edge = true;
+        advertised_ready_id = 0;
+        staged_token_step = 0;
         if (paused && !next) {
             completion_deadline = clock::now() + completion_budget;
         }
@@ -280,20 +295,54 @@ bool afsun_output::control(const json & reply) {
     return false;
 }
 
-std::vector<int> afsun_output::take_tolerance_directions() {
-    std::vector<int> result;
-    result.swap(tolerance_directions);
-    return result;
+bool afsun_output::take_tolerance_update(double & tolerance, bool & blocking_edge) noexcept {
+    if (!tolerance_changed) return false;
+    tolerance = control_tolerance;
+    blocking_edge = tolerance_blocking_edge;
+    tolerance_changed = false;
+    tolerance_blocking_edge = false;
+    return true;
 }
 
 void afsun_output::report_producer_status(double tolerance, std::optional<double> uncertainty, const char * state) {
+    report_manual_status(tolerance, uncertainty, state, manual_status{});
+}
+
+uint64_t afsun_output::take_token_step() noexcept {
+    const uint64_t id = staged_token_step;
+    staged_token_step = 0;
+    return id;
+}
+
+void afsun_output::report_manual_status(double tolerance, std::optional<double> uncertainty, const char * state,
+                                        const manual_status & manual) {
     if (!producer_status_negotiated) return;
+    control_tolerance = tolerance;
+    control_uncertainty = uncertainty;
     if (!std::isfinite(tolerance) || tolerance < 0.0 || tolerance > 1.0 ||
             (uncertainty && (!std::isfinite(*uncertainty) || *uncertainty < 0.0 || *uncertainty > 1.0)) ||
             (strcmp(state, "generating") && strcmp(state, "paused") && strcmp(state, "idle"))) {
         fail("invalid producer status");
     }
-    if (producer_status_reported && reported_tolerance == tolerance && reported_uncertainty == uncertainty && reported_state == state) return;
+    if (manual_step_required && (strcmp(manual.phase, "waiting") && strcmp(manual.phase, "blocked") &&
+            strcmp(manual.phase, "generating") && strcmp(manual.phase, "output") && strcmp(manual.phase, "idle"))) fail("invalid manual status");
+    if (manual_step_required) {
+        const bool waiting = !strcmp(manual.phase, "waiting");
+        const bool has_result = manual.result != nullptr;
+        const char * mapped = waiting || !strcmp(manual.phase, "blocked") ? "paused" :
+            !strcmp(manual.phase, "idle") ? "idle" : "generating";
+        if ((waiting ? manual.ready_id == 0 : manual.ready_id != 0) || (manual.last_id == 0) != !has_result ||
+                (has_result && strcmp(manual.result, "accepted") && strcmp(manual.result, "discarded")) || strcmp(state, mapped)) {
+            fail("invalid manual status");
+        }
+    }
+    if (producer_status_reported && reported_tolerance == tolerance && reported_uncertainty == uncertainty && reported_state == state &&
+            (!manual_step_required || (reported_manual.phase == std::string(manual.phase) && reported_manual.committed == manual.committed &&
+             reported_manual.ready_id == manual.ready_id && reported_manual.last_id == manual.last_id &&
+             ((reported_manual.result == nullptr && manual.result == nullptr) || (reported_manual.result && manual.result && !strcmp(reported_manual.result, manual.result))) &&
+             reported_manual.tolerance_enabled == manual.tolerance_enabled))) return;
+    advertised_ready_id = manual_step_required && !strcmp(manual.phase, "waiting") ? manual.ready_id : 0;
+    if (!advertised_ready_id) staged_token_step = 0;
     producer_status_pending = true;
     const auto deadline = clock::now() + seconds(10);
     while (probing) {
@@ -309,6 +358,14 @@ void afsun_output::report_producer_status(double tolerance, std::optional<double
     json request = {{"v", 1}, {"op", "producer_status"}, {"session", session},
                     {"tolerance", tolerance}, {"state", state}};
     if (uncertainty) request["uncertainty"] = *uncertainty;
+    if (manual_step_required) {
+        json m = {{"phase", manual.phase}, {"committed", manual.committed}};
+        if (!strcmp(manual.phase, "waiting")) m["ready_id"] = manual.ready_id;
+        if (manual.last_id) m["last_id"] = manual.last_id;
+        if (manual.result) m["result"] = manual.result;
+        if (manual.tolerance_enabled) m["tolerance_enabled"] = true;
+        request["manual"] = std::move(m);
+    }
     send_request(request);
     const auto status_deadline = clock::now() + seconds(5);
     for (;;) {
@@ -322,6 +379,7 @@ void afsun_output::report_producer_status(double tolerance, std::optional<double
                 reported_tolerance = tolerance;
                 reported_uncertainty = uncertainty;
                 reported_state = state;
+                reported_manual = manual;
                 producer_status_pending = false;
                 return;
             }
@@ -333,10 +391,9 @@ void afsun_output::report_producer_status(double tolerance, std::optional<double
 }
 
 void afsun_output::wait_for_event() {
-    const size_t before_controls = tolerance_directions.size();
     const bool before_paused = paused;
     service();
-    if (tolerance_directions.size() != before_controls || paused != before_paused) {
+    if (tolerance_changed || paused != before_paused) {
         return;
     }
     if (!failure.empty()) fail(failure, failure_kind_);
@@ -414,8 +471,9 @@ json afsun_output::receive(int timeout, bool completion) {
 
 void afsun_output::authorize(const std::string & device, const std::string & layout) {
     std::vector<std::string> requested_features{"pause_resume"};
-    if (producer_controls_required) requested_features.push_back("producer_controls");
+    if (producer_controls_required || manual_step_required) requested_features.push_back("producer_controls");
     requested_features.push_back("producer_status");
+    if (manual_step_required) requested_features.push_back("manual_step_v1");
     json request = {{"v", 1}, {"op", "open"}, {"capability", "text"},
                     {"features", requested_features}};
     if (!device.empty()) {
@@ -435,8 +493,9 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
     // Only this exact first response permits a single fresh legacy connection.
     // No pending approval, grant or text can have been observed or replayed.
     if (pending == json({{"v", 1}, {"ok", false}, {"error", "invalid_request"}})) {
-        if (producer_controls_required) {
-            fail("Afsun does not support required pause/resume and producer_controls capabilities");
+        if (producer_controls_required || manual_step_required) {
+            fail(manual_step_required ? "Afsun must support pause_resume, producer_controls, producer_status and manual_step_v1 for manual generation; update Afsun and retry" :
+                 "Afsun does not support required pause/resume and producer_controls capabilities");
         }
         if (!buffer.empty()) {
             fail("unexpected data after negotiation rejection");
@@ -481,13 +540,15 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
             negotiated_features.push_back(name);
         }
         if (negotiated_features.empty() || negotiated_features.front() != "pause_resume" ||
-                (producer_controls_required && std::find(negotiated_features.begin(), negotiated_features.end(), "producer_controls") == negotiated_features.end()))
-            fail("Afsun did not grant the requested session controls");
+                (producer_controls_required && std::find(negotiated_features.begin(), negotiated_features.end(), "producer_controls") == negotiated_features.end()) ||
+                (manual_step_required && negotiated_features != requested_features))
+            fail(manual_step_required ? "Afsun grant is missing a required manual inference capability; update Afsun and retry" : "Afsun did not grant the requested session controls");
         negotiated = true;
         producer_controls_negotiated = std::find(negotiated_features.begin(), negotiated_features.end(), "producer_controls") != negotiated_features.end();
         producer_status_negotiated = std::find(negotiated_features.begin(), negotiated_features.end(), "producer_status") != negotiated_features.end();
+        manual_step_negotiated = std::find(negotiated_features.begin(), negotiated_features.end(), "manual_step_v1") != negotiated_features.end();
         next_probe = clock::now() + seconds(15);
-    } else if (producer_controls_required) {
+    } else if (producer_controls_required || manual_step_required) {
         fail("Afsun did not negotiate required producer_controls capability");
     }
     fprintf(stderr, "Afsun %s mode.\n", negotiated ? "pause/resume" : "legacy");

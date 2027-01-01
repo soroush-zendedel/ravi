@@ -2,6 +2,7 @@
 #include "common.h"
 #include "configuration.h"
 #include "log.h"
+#include "manual-step.h"
 #include "ravi-tui.h"
 
 #include "cli-context.h"
@@ -196,11 +197,14 @@ int llama_cli(int argc, char ** argv) {
 #endif
 
     std::atomic<float> active_hesitation_tolerance(params.sampling.hesitation_tolerance);
-    if (params.sampling.hesitation == "pause") {
+    common_manual_step step;
+    if (params.manual_generation || params.sampling.hesitation == "pause") {
         if (!::isatty(STDIN_FILENO)) {
-            fprintf(stderr, "Hesitation pause requires an interactive terminal for threshold adjustment\n");
+            fprintf(stderr, "%s\n", params.manual_generation ? "Manual generation requires an interactive terminal" :
+                    "Hesitation pause requires an interactive terminal for threshold adjustment");
             return 1;
         }
+        if (params.manual_generation) params.manual_step = &step;
         params.sampling.hesitation_cancel = &cli_context::interrupted();
         params.sampling.hesitation_active_tolerance = &active_hesitation_tolerance;
     }
