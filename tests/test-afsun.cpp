@@ -56,14 +56,20 @@ static void settings_and_results() {
         require(values[9] == "Hesitation tolerance: 0.66 (default)");
 
         config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"},
-            {"--compute-policy", "human"},
-            {"--hesitation", "pause"}, {"--hesitation-tolerance", "0.35"}};
+            {"--compute-policy", common_compute_backend_uses_openmp() ? "performance" : "human"},
+            {"--hesitation", common_compute_backend_uses_openmp() ? "observe" : "pause"},
+            {"--hesitation-tolerance", "0.35"}};
+        if (!common_compute_backend_uses_openmp()) {
+            config.profiles.at("focused").settings["--poll"] = "0";
+            config.profiles.at("focused").settings["--poll-batch"] = "0";
+        }
         ravi_configuration_save(config, ravi_configuration_path());
         values = ravi_tui_inference_settings(config, "focused", error);
         require(error.empty() && values[0].find("Context size: 4096 (profile)") == 0);
         require(values[1].find("Generation token limit: 256 (profile)") == 0);
         require(values[4].find("Temperature: 0.7 (profile)") == 0);
-        require(values[8].find("Hesitation mode: pause (profile)") == 0);
+        require(values[8].find(common_compute_backend_uses_openmp() ? "Hesitation mode: observe (profile)" :
+                               "Hesitation mode: pause (profile)") == 0);
         require(values[9].find("Hesitation tolerance: 0.35 (profile)") == 0);
 
         require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);
@@ -257,6 +263,12 @@ static void arguments() {
         for (auto & arg : args) { argv.push_back(arg.data()); }
         common_params unsupported;
         require(!common_params_parse(argv.size(), argv.data(), unsupported, LLAMA_EXAMPLE_CLI));
+        args = {"llama-cli", "--offline", "--compute-policy", "human", "--poll", "0", "--poll-batch", "0",
+                "--hesitation", "pause", "-m", "mock.gguf"};
+        argv.clear();
+        for (auto & arg : args) { argv.push_back(arg.data()); }
+        common_params unsupported_pause;
+        require(!common_params_parse(argv.size(), argv.data(), unsupported_pause, LLAMA_EXAMPLE_CLI));
     } else {
         auto human = parse({"llama-cli", "--offline", "--compute-policy", "human"});
         require(human.compute.policy == common_compute_policy::human);

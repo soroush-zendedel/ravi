@@ -170,8 +170,10 @@ int main() {
     assert(hesitation_params.sampling.hesitation == "observe");
     assert(std::abs(hesitation_params.sampling.hesitation_tolerance - 0.35f) < 1e-6f);
     common_params pause_params;
-    assert(parse_args({"ravi", "--offline", "-m", "model.gguf", "--compute-policy", "human", "--hesitation", "pause"}, pause_params));
-    assert(pause_params.sampling.hesitation == "pause");
+    const bool pause_ok = parse_args({"ravi", "--offline", "-m", "model.gguf", "--compute-policy", "human",
+                                      "--poll", "0", "--poll-batch", "0", "--hesitation", "pause"}, pause_params);
+    assert(pause_ok == !common_compute_backend_uses_openmp());
+    if (pause_ok) assert(pause_params.sampling.hesitation == "pause");
     common_params unsupported_pause_params;
     assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "pause"}, unsupported_pause_params));
     common_params afsun_pause_params;
