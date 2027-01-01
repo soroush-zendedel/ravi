@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source "$repo_dir/scripts/package-version.sh"
 build_dir=${1:-"$repo_dir/build/release"}
 output_dir=${2:-"$repo_dir/dist"}
 version=${3:-}
@@ -16,14 +17,15 @@ if [[ ! -x "$build_dir/bin/ravi" || ! -x "$build_dir/bin/llama-server" ]]; then
     exit 1
 fi
 if [[ -z "$version" ]]; then
-    version=$("$build_dir/bin/ravi" --version | sed -n '1s/^version: \([^ ]*\).*/\1/p')
-    if [[ -z "$version" ]]; then
-        echo "error: could not read Ravi version from $build_dir/bin/ravi; pass it as the third argument" >&2
+    version=$(ravi_package_version_from_binary "$build_dir/bin/ravi") || {
+        echo "error: could not read Ravi version from $build_dir/bin/ravi; pass a valid version as the third argument" >&2
         exit 1
-    fi
+    }
+else
+    version=$(ravi_package_version_resolve "$version" "") || exit 1
 fi
 release_notes="$repo_dir/docs/releases/v${version}.md"
-if [[ ! -f "$release_notes" ]]; then
+if [[ ! -f "$release_notes" && "$version" != *-dev ]]; then
     echo "error: release notes not found for version $version: $release_notes" >&2
     exit 1
 fi
@@ -31,9 +33,9 @@ for tool in dpkg-deb dpkg-shlibdeps sha256sum strip tar gzip file ldd; do
     command -v "$tool" >/dev/null || { echo "error: required packaging tool is missing: $tool" >&2; exit 1; }
 done
 
-package_name="ravi-v${version}-linux-x86_64"
-deb_name="ravi-v${version}-linux-amd64.deb"
-debian_version=$(sed 's/-/~/1' <<<"$version" | tr -d '\n')
+package_name=$(ravi_package_archive_stem "$version")
+deb_name=$(ravi_package_deb_name "$version")
+debian_version=$(ravi_package_debian_version "$version")
 mkdir -p "$output_dir"
 output_dir=$(cd "$output_dir" && pwd)
 stage_dir=$(mktemp -d "$output_dir/.ravi-package.XXXXXX")
@@ -88,7 +90,9 @@ cp -a "$repo_dir/licenses" "$payload/share/doc/ravi/"
 cp "$repo_dir/docs/afsun.md" "$repo_dir/docs/afsun-backpressure.md" "$repo_dir/docs/build.md" "$repo_dir/docs/models.md" \
     "$repo_dir/docs/function-calling.md" "$repo_dir/docs/multimodal.md" "$repo_dir/docs/install.md" \
     "$payload/share/doc/ravi/docs/"
-cp "$release_notes" "$payload/share/doc/ravi/docs/releases/"
+if [[ -f "$release_notes" ]]; then
+    cp "$release_notes" "$payload/share/doc/ravi/docs/releases/"
+fi
 cp -a "$repo_dir/docs/stage24b" "$repo_dir/docs/stage24c" "$repo_dir/docs/stage25" "$repo_dir/docs/stage25c" \
     "$payload/share/doc/ravi/docs/"
 cp "$repo_dir/src/server/README.md" "$payload/share/doc/ravi/docs/server.md"
@@ -124,14 +128,15 @@ tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric
     -cf - -C "$stage_dir/archive" "$package_name" | gzip -n > "$archive"
 
 deb_root="$stage_dir/deb-root"
-install_dir="$deb_root/usr/lib/ravi/v${version}"
+install_version_dir=$(ravi_package_install_version_dir "$version")
+install_dir="$deb_root/usr/lib/ravi/$install_version_dir"
 mkdir -p "$install_dir" "$deb_root/usr/bin" "$deb_root/usr/share/doc/ravi" "$deb_root/usr/share/ravi"
 cp -a "$bin_dir" "$install_dir/"
 cp -a "$payload/share/doc/ravi/." "$deb_root/usr/share/doc/ravi/"
 cp "$repo_dir/LICENSE" "$deb_root/usr/share/doc/ravi/copyright"
 cp -a "$payload/share/ravi/resources" "$deb_root/usr/share/ravi/"
-ln -s "../lib/ravi/v${version}/bin/ravi" "$deb_root/usr/bin/ravi"
-ln -s "../lib/ravi/v${version}/bin/llama-server" "$deb_root/usr/bin/llama-server"
+ln -s "../lib/ravi/$install_version_dir/bin/ravi" "$deb_root/usr/bin/ravi"
+ln -s "../lib/ravi/$install_version_dir/bin/llama-server" "$deb_root/usr/bin/llama-server"
 mkdir -p "$deb_root/DEBIAN"
 cat > "$deb_root/DEBIAN/control" <<CONTROL
 Package: ravi
