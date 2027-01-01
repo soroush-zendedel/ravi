@@ -50,6 +50,7 @@ enum stop_type {
     STOP_TYPE_EOS,
     STOP_TYPE_WORD,
     STOP_TYPE_LIMIT,
+    STOP_TYPE_TOKEN_UNCERTAINTY,
 };
 
 enum server_control_action {
@@ -429,6 +430,11 @@ struct server_task_result_cmpl_final : server_task_result {
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
+    std::string hesitation_mode = "off";
+    float hesitation_tolerance = 0.5f;
+    bool has_hesitation_max = false;
+    float hesitation_max = 0.0f;
+    size_t hesitation_scored = 0;
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;

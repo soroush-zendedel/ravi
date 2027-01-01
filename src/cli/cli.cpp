@@ -195,6 +195,16 @@ int llama_cli(int argc, char ** argv) {
     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
 
+    std::atomic<float> active_hesitation_tolerance(params.sampling.hesitation_tolerance);
+    if (params.sampling.hesitation == "pause") {
+        if (!::isatty(STDIN_FILENO)) {
+            fprintf(stderr, "Hesitation pause requires an interactive terminal for threshold adjustment\n");
+            return 1;
+        }
+        params.sampling.hesitation_cancel = &cli_context::interrupted();
+        params.sampling.hesitation_active_tolerance = &active_hesitation_tolerance;
+    }
+
     cli_context ctx_cli(params);
 
     if (!ctx_cli.init()) {

@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <atomic>
 #include <list>
 #include <set>
 #include <sstream>
@@ -248,6 +249,11 @@ inline bool common_grammar_needs_prefill(const common_grammar & g) {
 
 // sampling parameters
 struct common_params_sampling {
+    // Optional raw-logit token hesitation control.
+    std::string hesitation = "off";
+    float hesitation_tolerance = 0.66f;
+    std::atomic<bool> * hesitation_cancel = nullptr; // transient CLI cancellation signal; never persisted
+    std::atomic<float> * hesitation_active_tolerance = nullptr; // transient session value; never persisted
     uint32_t seed = LLAMA_DEFAULT_SEED; // the seed used to initialize llama_sampler
 
     int32_t n_prev             = 64;     // number of previous tokens to remember

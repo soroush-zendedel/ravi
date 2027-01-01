@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <poll.h>
 #include <unistd.h>
 
@@ -60,8 +61,34 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     auto vocab = llama_model_get_vocab(llama_get_model(ctx));
     common_batch batch(ctx);
     llama_pos pos = 0;
+    float active_tolerance = common_sampler_hesitation_tolerance(sampler);
+    auto report_status = [&](std::optional<double> uncertainty, const char * state) {
+        output.report_producer_status(active_tolerance, uncertainty, state);
+    };
+    auto apply_controls = [&](std::optional<double> uncertainty = std::nullopt) {
+        bool changed = false;
+        for (const int direction : output.take_tolerance_directions()) {
+            active_tolerance = common_hesitation_adjust_tolerance(active_tolerance, direction);
+            common_sampler_set_hesitation_tolerance(sampler, active_tolerance);
+            if (params.sampling.hesitation_active_tolerance) {
+                params.sampling.hesitation_active_tolerance->store(active_tolerance, std::memory_order_relaxed);
+            }
+            fprintf(stderr, "Afsun hesitation tolerance: %.2f\n", active_tolerance);
+            changed = true;
+        }
+        if (changed) report_status(uncertainty, output.operator_paused() ? "paused" : "generating");
+    };
+    auto check = [&]() {
+        output.check([&](bool paused) {
+            apply_controls();
+            auto uncertainty = common_sampler_hesitation_paused(sampler)
+                ? std::optional<double>{common_sampler_hesitation_score(sampler)} : std::optional<double>{};
+            report_status(uncertainty, paused ? "paused" : "generating");
+        });
+        apply_controls();
+    };
     auto decode = [&](llama_token * tokens, int n) {
-        output.check();
+        check();
         batch.clear();
         for (int i = 0; i < n; ++i) {
             batch.add(tokens[i], pos++, 0, i == n - 1);
@@ -86,7 +113,7 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
             trace.prefill_done = true;
             trace.record("prefill_end");
         }
-        output.check();
+        check();
         if (rc != 0) {
             throw afsun_error("decode failed");
         }
@@ -141,11 +168,51 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     }
     trace.record("generation_begin");
     bool ended_by_eos = false;
+    bool stopped_for_uncertainty = false;
     for (size_t i = 0; i < limit; ++i) {
-        output.check();
+        check();
         trace.record("sample_begin");
         llama_token token = common_sampler_sample(sampler, ctx, -1);
         ++trace.samples;
+        if (params.sampling.hesitation == "stop" && common_sampler_hesitation_invalid(sampler)) {
+            throw afsun_error("hesitation uncertainty is unavailable for non-finite or transformed logits; disable backend sampling");
+        }
+        if (params.sampling.hesitation == "pause" && common_sampler_hesitation_invalid(sampler)) {
+            throw afsun_error("hesitation uncertainty is unavailable for non-finite or transformed logits; disable backend sampling");
+        }
+        if (common_sampler_hesitation_stopped(sampler)) {
+            stopped_for_uncertainty = true;
+            if (result) {
+                result->reason = ravi_session_end_reason::token_uncertainty_limit;
+                result->generated_tokens = trace.generated_tokens;
+                result->has_generated_tokens = true;
+                result->hesitation_mode = params.sampling.hesitation;
+                result->hesitation_tolerance = active_tolerance;
+                result->has_hesitation_max = true;
+                result->hesitation_max = common_sampler_hesitation_max(sampler);
+                result->hesitation_scored = common_sampler_hesitation_scored(sampler);
+            }
+            trace.generation_done = true;
+            trace.record("generation_end");
+            break;
+        }
+        if (common_sampler_hesitation_paused(sampler)) {
+            report_status(common_sampler_hesitation_score(sampler), "paused");
+            fprintf(stderr, "Afsun hesitation pause: uncertainty %.6f; active tolerance %.6f. Waiting for authorized remote tolerance control.\n",
+                    common_sampler_hesitation_score(sampler), active_tolerance);
+            while (!common_sampler_hesitation_pending_permitted(sampler) || output.operator_paused()) {
+                output.wait_for_event();
+                apply_controls(common_sampler_hesitation_score(sampler));
+                report_status(common_sampler_hesitation_score(sampler),
+                              output.operator_paused() ? "paused" : "generating");
+            }
+            token = common_sampler_hesitation_resume_pending(sampler, ctx, -1);
+            if (token == LLAMA_TOKEN_NULL) {
+                throw afsun_error("pending token distribution could not resume after hesitation pause");
+            }
+            report_status(std::nullopt, output.operator_paused() ? "paused" : "generating");
+            if (trace.enabled) trace.record("hesitation_resumed");
+        }
         if (!llama_vocab_is_eog(vocab, token)) {
             ++trace.generated_tokens;
         }
@@ -157,7 +224,7 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
             trace.generation_done = true;
             trace.record("generation_end");
         }
-        output.check();
+        check();
         if (llama_vocab_is_eog(vocab, token)) {
             ended_by_eos = true;
             break;
@@ -188,7 +255,14 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     }
     if (result) {
         const size_t context_remaining = llama_n_ctx(ctx) > prompt.size() ? llama_n_ctx(ctx) - prompt.size() : 0;
-        result->reason = ravi_session_generation_end_reason(ended_by_eos, params.n_predict, context_remaining);
+        if (!stopped_for_uncertainty) result->reason = ravi_session_generation_end_reason(ended_by_eos, params.n_predict, context_remaining);
+        result->hesitation_mode = params.sampling.hesitation;
+        result->hesitation_tolerance = active_tolerance;
+        if (params.sampling.hesitation != "off") {
+            result->has_hesitation_max = common_sampler_hesitation_scored(sampler) > 0;
+            result->hesitation_max = common_sampler_hesitation_max(sampler);
+            result->hesitation_scored = common_sampler_hesitation_scored(sampler);
+        }
     }
     trace.record("generation_loop_end");
     if (!pending.empty()) {
@@ -251,6 +325,9 @@ int afsun_run(common_params & params, ravi_session_result * result) {
         }
         chat.apply_sampling(params.sampling);
         common_sampler_ptr sampler(common_sampler_init(model, params.sampling));
+        if (params.sampling.hesitation != "off") {
+            common_sampler_set_hesitation(sampler.get(), params.sampling.hesitation, params.sampling.hesitation_tolerance);
+        }
         llama_tokens prompt;
         for (const auto & part : chat.prompt().parts) {
             auto tokens = common_tokenize(vocab, part.text, prompt.empty(), !part.is_input());
@@ -261,8 +338,10 @@ int afsun_run(common_params & params, ravi_session_result * result) {
         }
 
         afsun_output output(interrupted, trace.enabled ? &trace : nullptr);
+        output.require_producer_controls(params.sampling.hesitation == "pause");
         output.authorize(params.afsun_device, params.afsun_layout);
         output.focus();
+        output.report_producer_status(common_sampler_hesitation_tolerance(sampler.get()), std::nullopt, "generating");
         // CPU worker 0 services the same adapter synchronously while this
         // producer waits in decode. It aborts only for terminal cancellation.
         llama_set_abort_callback(ctx, [](void * data) {
@@ -275,6 +354,7 @@ int afsun_run(common_params & params, ravi_session_result * result) {
             throw;
         }
         llama_set_abort_callback(ctx, nullptr, nullptr);
+        output.report_producer_status(common_sampler_hesitation_tolerance(sampler.get()), std::nullopt, "idle");
         output.finish();
         return 0;
     } catch (const afsun_error & e) {

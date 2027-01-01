@@ -15,6 +15,7 @@ enum class ravi_session_end_reason {
     unsupported_character,
     connection_failure,
     timeout,
+    token_uncertainty_limit,
 };
 
 struct ravi_session_result {
@@ -23,6 +24,11 @@ struct ravi_session_result {
     size_t generated_tokens = 0;
     bool has_effective_limit = false;
     size_t effective_limit = 0;
+    std::string hesitation_mode = "off";
+    double hesitation_tolerance = 0.5;
+    bool has_hesitation_max = false;
+    double hesitation_max = 0.0;
+    size_t hesitation_scored = 0;
 };
 
 std::string ravi_session_result_to_json(const ravi_session_result & result);

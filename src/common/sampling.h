@@ -4,7 +4,9 @@
 
 #include "common.h"
 
+#include <algorithm>
 #include <string>
+#include <cmath>
 #include <vector>
 
 // common_sampler extends llama_sampler with additional functionality:
@@ -33,6 +35,14 @@
 //
 
 struct common_sampler;
+
+inline bool common_hesitation_exceeds_tolerance(float uncertainty, float tolerance) {
+    return std::isfinite(uncertainty) && uncertainty > tolerance;
+}
+
+inline float common_hesitation_adjust_tolerance(float tolerance, int direction) {
+    return std::clamp(tolerance + (direction > 0 ? 0.05f : -0.05f), 0.0f, 1.0f);
+}
 
 // llama_sampler API overloads
 
@@ -66,6 +76,21 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+
+// Optional pre-sampling uncertainty gate. The score is 1 - max probability
+// under a unit-temperature softmax of the raw logits.
+void common_sampler_set_hesitation(struct common_sampler * gsmpl, const std::string & mode, float tolerance);
+void common_sampler_set_hesitation(struct common_sampler * gsmpl, bool stop, float tolerance); // Stage 26D compatibility
+bool common_sampler_hesitation_stopped(const struct common_sampler * gsmpl);
+bool common_sampler_hesitation_paused(const struct common_sampler * gsmpl);
+bool common_sampler_hesitation_invalid(const struct common_sampler * gsmpl);
+float common_sampler_hesitation_max(const struct common_sampler * gsmpl);
+size_t common_sampler_hesitation_scored(const struct common_sampler * gsmpl);
+float common_sampler_hesitation_score(const struct common_sampler * gsmpl);
+float common_sampler_hesitation_tolerance(const struct common_sampler * gsmpl);
+void common_sampler_set_hesitation_tolerance(struct common_sampler * gsmpl, float tolerance);
+bool common_sampler_hesitation_pending_permitted(const struct common_sampler * gsmpl);
+llama_token common_sampler_hesitation_resume_pending(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
 // generalized version of common_sampler_sample
 //

@@ -1315,7 +1315,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 bool common_params_apply_profile_settings(common_params & params, const std::map<std::string, std::string> & settings,
                                           llama_example ex, std::string & error) {
     static const std::set<std::string> allowed = {
-        "--model", "--mmproj", "--output", "--output-file", "--compute-policy",
+        "--model", "--mmproj", "--output", "--output-file", "--compute-policy", "--hesitation", "--hesitation-tolerance",
         "--threads", "--threads-batch", "--cpu-mask", "--cpu-range", "--cpu-strict", "--prio", "--poll",
         "--cpu-mask-batch", "--cpu-range-batch", "--cpu-strict-batch", "--prio-batch", "--poll-batch",
         "--ctx-size", "--batch-size", "--ubatch-size", "--predict", "--n-predict", "--seed", "--temp", "--top-k",
@@ -1370,6 +1370,22 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (!common_params_parse_ex(argc, argv, ctx_arg)) {
             ctx_arg.params = params_org;
             return false;
+        }
+        if (ctx_arg.params.sampling.hesitation != "off") {
+            if (ctx_arg.params.sampling.backend_sampling) {
+                throw std::invalid_argument("hesitation requires CPU-visible raw logits; disable backend sampling");
+            }
+            if (!spec_types_is_default(ctx_arg.params)) {
+                throw std::invalid_argument("hesitation is not supported with speculative decoding");
+            }
+            if (!ctx_arg.params.server_base.empty()) {
+                throw std::invalid_argument("hesitation requires Ravi's managed local inference runtime, not --server-base");
+            }
+            if (ctx_arg.params.sampling.hesitation == "pause" &&
+                    (ctx_arg.params.compute.policy != common_compute_policy::human ||
+                     ctx_arg.params.compute.decode.poll != 0 || ctx_arg.params.compute.prefill.poll != 0)) {
+                throw std::invalid_argument("hesitation pause requires --compute-policy human with both decode and prefill polling disabled (poll 0 and poll-batch 0)");
+            }
         }
         if (ctx_arg.params.usage) {
             common_params_print_usage(ctx_arg);
@@ -1610,6 +1626,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ));
+    add_opt(common_arg(
+        {"--hesitation"}, "off|observe|stop|pause",
+        "observe uncertainty, stop above tolerance, or pause for terminal or authorized Afsun tolerance control (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "off" && value != "observe" && value != "stop" && value != "pause") {
+                throw std::invalid_argument("--hesitation must be off, observe, stop, or pause");
+            }
+            params.sampling.hesitation = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--hesitation-tolerance"}, "VALUE",
+        "maximum allowed raw-logit uncertainty for --hesitation stop or pause (normalized 0 to 1; higher permits more uncertainty)",
+        [](common_params & params, const std::string & value) {
+            size_t used = 0;
+            float parsed;
+            try {
+                parsed = std::stof(value, &used);
+            } catch (...) {
+                throw std::invalid_argument("--hesitation-tolerance must be a finite number from 0 to 1");
+            }
+            if (used != value.size() || !std::isfinite(parsed) || parsed < 0.0f || parsed > 1.0f) {
+                throw std::invalid_argument("--hesitation-tolerance must be a finite number from 0 to 1");
+            }
+            params.sampling.hesitation_tolerance = parsed;
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--show-compute-config"},
         "show requested compute settings and verified process affinity, then exit",

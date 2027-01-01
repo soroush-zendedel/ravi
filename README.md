@@ -4,7 +4,7 @@ Ravi is a CPU-only GGUF inference engine for Linux x86_64, developed for RaviOS.
 
 Ravi is derived from the llama.cpp 1.1.1-dev source snapshot imported in commit `634586a`. The original upstream commit identifier is unknown. Ravi keeps the original MIT license, copyright notices, third-party notices, llama and ggml APIs, and upstream attribution. See [LICENSE](LICENSE), [AUTHORS](AUTHORS), and [third-party licenses](licenses/).
 
-Current release target: **v0.3.0-alpha.1 — The Human Interface**. See [release notes](docs/releases/v0.3.0-alpha.1.md).
+Current release target: **v0.4.0-alpha.1 — The Right to Doubt**. See [release notes](docs/releases/v0.4.0-alpha.1.md).
 
 ## Build and run
 
@@ -45,7 +45,9 @@ Ravi consumes prepared GGUF models. Conversion, quantization, adapter export, an
 
 ## Afsun output
 
-The CLI can cooperatively pause and resume one generated response through Afsun with manual physical authorization, bounded producer backpressure, live typing-speed control, cancellation, and revocation. Pause takes effect at a safe decoding boundary and preserves model context, KV cache, and sampler state. Ravi remains independently installable from Afsun. Legacy Afsun sessions continue without pause support; pause is negotiated with Afsun v0.2.0-beta.3. US English and the supported Persian layout are available. Text is sent to the focused window after the owner approves the request in Afsun. Automated checks use a mock endpoint and do not send desktop keyboard input.
+Ravi can measure token uncertainty from the raw next-token distribution with `--hesitation off|observe|stop|pause`. This score describes how concentrated that distribution is; it does not measure factual correctness, what the model knows, or the evidence behind an answer. The experimental default tolerance is 0.66, and live adjustments use steps of 0.05. Pause retains the pending distribution and inference state at a safe decoding boundary. Afsun can adjust tolerance during an authorized session and report confirmed producer status. Pause requires the Human compute policy with `--poll 0 --poll-batch 0`. Legacy Afsun sessions retain supported modes without producer controls; Pause requires negotiated controls. See [token hesitation](docs/stage26d/hesitation.md), [Afsun usage](docs/afsun.md), and the [release notes](docs/releases/v0.4.0-alpha.1.md).
+
+The CLI can cooperatively pause and resume one generated response through Afsun with manual physical authorization, bounded producer backpressure, live typing-speed control, cancellation, and revocation. Ravi remains independently installable from Afsun. Pause/resume is negotiated with published Afsun v0.2.0-beta.3; legacy Afsun sessions continue without pause support. US English and the supported Persian layout are available. Text is sent to the focused window after the owner approves the request in Afsun. Automated checks use a mock endpoint and do not send desktop keyboard input.
 
 ```sh
 build/release/bin/ravi -m model.gguf --output afsun

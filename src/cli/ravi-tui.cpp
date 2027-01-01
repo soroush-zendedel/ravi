@@ -478,9 +478,11 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
         {"Top K", integer(params.sampling.top_k)},
         {"Top P", decimal(params.sampling.top_p)},
         {"Repeat penalty", decimal(params.sampling.penalty_repeat)},
+        {"Hesitation mode", params.sampling.hesitation},
+        {"Hesitation tolerance", decimal(params.sampling.hesitation_tolerance)},
     };
     const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size",
-        "--temp", "--top-k", "--top-p", "--repeat-penalty"};
+        "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance"};
     std::vector<std::string> entries;
     entries.reserve(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -492,8 +494,8 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
 static void inference_screen(tui_terminal & terminal, ravi_configuration & config) {
     auto active = ensure_profile(terminal, config);
     if (!active) return;
-    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty"};
-    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty"};
+    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance"};
+    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1"};
     for (;;) {
         std::string error;
         std::vector<std::string> entries = ravi_tui_inference_settings(config, *active, error);
@@ -504,7 +506,7 @@ static void inference_screen(tui_terminal & terminal, ravi_configuration & confi
         entries.push_back("Back");
         auto field = select_menu(terminal, "Inference settings", "Saved profile: " + *active + " · validated by Ravi's CLI settings handlers.",
             entries);
-        if (!field || *field == 8) return;
+        if (!field || *field == keys.size()) return;
         auto value = prompt_value(terminal, labels[*field], setting(config, *active, keys[*field], ""));
         if (value) update_setting(terminal, config, keys[*field], *value);
     }
