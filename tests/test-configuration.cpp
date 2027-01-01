@@ -144,6 +144,8 @@ int main() {
     auto human_settings = std::map<std::string, std::string>{{"--compute-policy", "human"},
                                                              {"--model", (model_dir / "main.gguf").string()}};
     assert(ravi_configuration_set_profile(loaded, "human", human_settings, false, error));
+    human_settings["--generation-mode"] = "manual";
+    assert(ravi_configuration_set_profile(loaded, "step", human_settings, false, error));
     ravi_configuration_save(loaded, config_path);
 
     setenv("LLAMA_ARG_THREADS", "6", 1);
@@ -162,6 +164,24 @@ int main() {
     common_params legacy_params;
     assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_params));
     assert(!legacy_params.output_afsun); // selected profile is never implicitly applied to legacy CLI calls
+    assert(!legacy_params.manual_generation);
+    common_params manual;
+    bool supported = parse_args({"ravi", "--offline", "--profile", "step"}, manual);
+    assert(supported == !common_compute_backend_uses_openmp());
+    if (supported) assert(manual.manual_generation && !manual.manual_step);
+    common_params automatic;
+    assert(parse_args({"ravi", "--offline", "--profile", "step", "--compute-policy", "performance",
+                       "--generation-mode", "auto"}, automatic));
+    assert(!automatic.manual_generation);
+    for (const auto & option : std::vector<std::vector<std::string>>{
+             {"--compute-policy", "performance"}, {"--generation-mode", "fast"}, {"--poll", "1"},
+             {"--poll-batch", "1"}, {"--output", "afsun"}, {"--context-shift"}, {"--server-base", "http://localhost"},
+             {"--backend-sampling"}, {"--spec-type", "ngram-simple"}, {"--mmproj", "projector.gguf"}}) {
+        common_params invalid;
+        std::vector<std::string> args{"ravi", "--offline", "--profile", "step"};
+        args.insert(args.end(), option.begin(), option.end());
+        assert(!parse_args(args, invalid));
+    }
     assert(legacy_params.sampling.hesitation == "off");
     assert(std::abs(legacy_params.sampling.hesitation_tolerance - 0.66f) < 1e-6f);
 

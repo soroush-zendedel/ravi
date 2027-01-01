@@ -1315,7 +1315,7 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 bool common_params_apply_profile_settings(common_params & params, const std::map<std::string, std::string> & settings,
                                           llama_example ex, std::string & error) {
     static const std::set<std::string> allowed = {
-        "--model", "--mmproj", "--output", "--output-file", "--compute-policy", "--hesitation", "--hesitation-tolerance",
+        "--model", "--mmproj", "--output", "--output-file", "--compute-policy", "--generation-mode", "--hesitation", "--hesitation-tolerance",
         "--threads", "--threads-batch", "--cpu-mask", "--cpu-range", "--cpu-strict", "--prio", "--poll",
         "--cpu-mask-batch", "--cpu-range-batch", "--cpu-strict-batch", "--prio-batch", "--poll-batch",
         "--ctx-size", "--batch-size", "--ubatch-size", "--predict", "--n-predict", "--seed", "--temp", "--top-k",
@@ -1370,6 +1370,22 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (!common_params_parse_ex(argc, argv, ctx_arg)) {
             ctx_arg.params = params_org;
             return false;
+        }
+        if (params.manual_generation) {
+            if (params.output_afsun) {
+                throw std::invalid_argument("manual generation requires terminal output, Afsun stepping is not supported");
+            }
+            if (!params.server_base.empty() || !params.image.empty() || !params.mmproj.path.empty() ||
+                    params.embedding || params.n_parallel != 1 || params.ctx_shift) {
+                throw std::invalid_argument("manual generation requires managed local text chat with one slot and no context shifting");
+            }
+            if (params.sampling.backend_sampling || !spec_types_is_default(params)) {
+                throw std::invalid_argument("manual generation requires CPU sampling without speculative decoding");
+            }
+            if (params.compute.policy != common_compute_policy::human ||
+                    params.compute.decode.poll != 0 || params.compute.prefill.poll != 0) {
+                throw std::invalid_argument("manual generation requires --compute-policy human with --poll 0 and --poll-batch 0");
+            }
         }
         if (ctx_arg.params.sampling.hesitation != "off") {
             if (ctx_arg.params.sampling.backend_sampling) {
@@ -1626,6 +1642,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ));
+    add_opt(common_arg(
+        {"--generation-mode"}, "auto|manual",
+        "generate automatically (default) or step one token at a time in a Human terminal session",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "manual") {
+                throw std::invalid_argument("--generation-mode must be auto or manual");
+            }
+            params.manual_generation = value == "manual";
+        }
+    ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--hesitation"}, "off|observe|stop|pause",
         "observe uncertainty, stop above tolerance, or pause for terminal or authorized Afsun tolerance control (default: off)",

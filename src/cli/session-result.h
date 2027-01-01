@@ -29,6 +29,8 @@ struct ravi_session_result {
     bool has_hesitation_max = false;
     double hesitation_max = 0.0;
     size_t hesitation_scored = 0;
+    std::string generation_mode = "auto";
+    size_t permits_consumed = 0;
 };
 
 std::string ravi_session_result_to_json(const ravi_session_result & result);

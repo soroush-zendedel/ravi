@@ -5,17 +5,51 @@
 #include "base64.hpp"
 #include "log.h"
 #include "console.h"
+#include "manual-step.h"
 
 #include "json.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <set>
+#include <termios.h>
+#include <unistd.h>
 
 using json = common_json;
+
+// Give the producer single-key controls even with --simple-io. Restore
+// the prompt editor's mode and drop any remaining typeahead on every exit.
+struct manual_terminal {
+    static inline termios saved{};
+    static inline bool enabled = false;
+
+    bool enter() {
+        // The CLI's second interrupt uses std::exit, bypassing stack unwinding.
+        static const int registered = std::atexit(restore);
+        if (registered != 0) return false;
+        if (tcgetattr(STDIN_FILENO, &saved) != 0) return false;
+        termios mode = saved;
+        mode.c_lflag &= ~(ICANON | ECHO);
+        mode.c_cc[VMIN] = 1;
+        mode.c_cc[VTIME] = 0;
+        enabled = tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
+        return enabled;
+    }
+
+    static void restore() {
+        if (enabled) {
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved);
+            enabled = false;
+        }
+    }
+
+    ~manual_terminal() { restore(); }
+};
 
 struct cli_context_impl {
     json messages      = json::array();
@@ -118,6 +152,14 @@ bool cli_context::init() {
 
         spinner.emplace("\n\nLoading model...");
 
+        if (params.manual_step) {
+            // Context shifting is disabled, so -2 (fill context) has no separate token budget.
+            if (params.n_predict == -2) params.n_predict = -1;
+            // Only this CLI may submit work to the slot that reads its TTY.
+            std::random_device random;
+            for (int i = 0; i < 8; ++i) client.session_key += string_format("%08x", random());
+            params.api_keys = {client.session_key};
+        }
         server.emplace();
         if (!server->start(params)) {
             ui::show_error("server start failed");
@@ -349,6 +391,11 @@ void cli_context::write_output_file(const std::string & content) {
 
 bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings,
                                       ravi_session_result * session_result) {
+    if (session_result && params.manual_step) {
+        *session_result = ravi_session_result{};
+        session_result->generation_mode = "manual";
+        session_result->has_generated_tokens = true;
+    }
     if (session_result && params.sampling.hesitation != "off") {
         session_result->hesitation_mode = params.sampling.hesitation;
         session_result->hesitation_tolerance = params.sampling.hesitation_active_tolerance
@@ -368,6 +415,17 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
 
     bool stream_error = false;
 
+    std::optional<manual_terminal> terminal;
+    auto * step = params.manual_step;
+    if (step) {
+        if (!terminal.emplace().enter()) {
+            fprintf(stderr, "Cannot enable manual terminal controls\n");
+            step->cancelled = true;
+            return false;
+        }
+        fprintf(stderr, "\nManual generation | Space or Enter: step | p: pause/resume%s | q: cancel\n",
+                params.sampling.hesitation == "pause" ? " | +/-: tolerance" : "");
+    }
     ui::assistant_turn a;
 
     std::string err = client.post_sse("/v1/chat/completions", body.dump_safe(), should_stop, [&](const std::string & payload) {
@@ -430,6 +488,11 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
     });
 
     const bool cancelled = should_stop();
+    if (step && (cancelled || stream_error || !err.empty())) {
+        // A lost SSE connection must also wake a slot blocked on stdin.
+        step->cancelled = true;
+        server->stop();
+    }
     cli_context::interrupted().store(false);
 
     if (session_result) {
@@ -471,8 +534,17 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             session_result->has_generated_tokens = true;
             session_result->generated_tokens = content_out.completion_tokens;
         }
+        if (step) {
+            session_result->permits_consumed = step->consumed.load();
+            session_result->has_generated_tokens = true;
+            session_result->generated_tokens = step->committed.load();
+        }
     }
 
+    if (step) {
+        fprintf(stderr, "\nManual | generated tokens: %" PRIu64 " | steps consumed: %" PRIu64 "\n",
+                step->committed.load(), step->consumed.load());
+    }
     if (!err.empty()) {
         ui::show_error(format_error_message(err));
         return false;
@@ -732,7 +804,7 @@ int cli_context::run(ravi_session_result * session_result) {
             ));
         }
 
-        if (params.single_turn) {
+        if (params.single_turn || (params.manual_step && params.manual_step->cancelled)) {
             break;
         }
     }
@@ -744,6 +816,7 @@ int cli_context::run(ravi_session_result * session_result) {
 
 void cli_context::shutdown() {
     if (server) {
+        if (params.manual_step) params.manual_step->cancelled = true;
         server->stop();
         server.reset();
     }

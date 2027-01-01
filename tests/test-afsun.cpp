@@ -48,7 +48,8 @@ static void settings_and_results() {
         ravi_configuration_save(config, ravi_configuration_path());
         std::string error;
         auto values = ravi_tui_inference_settings(config, "focused", error);
-        require(error.empty() && values.size() == 10);
+        require(error.empty() && values.size() == 11);
+        require(values[10] == "Generation mode: auto (default)");
         require(values[0].find("Context size: ") == 0 && values[0].find(" (default)") != std::string::npos);
         require(values[1].find("Generation token limit: ") == 0 && values[1].find(" (default)") != std::string::npos);
         require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
@@ -60,6 +61,7 @@ static void settings_and_results() {
             {"--hesitation", common_compute_backend_uses_openmp() ? "observe" : "pause"},
             {"--hesitation-tolerance", "0.35"}};
         if (!common_compute_backend_uses_openmp()) {
+            config.profiles.at("focused").settings["--generation-mode"] = "manual";
             config.profiles.at("focused").settings["--poll"] = "0";
             config.profiles.at("focused").settings["--poll-batch"] = "0";
         }
@@ -71,6 +73,8 @@ static void settings_and_results() {
         require(values[8].find(common_compute_backend_uses_openmp() ? "Hesitation mode: observe (profile)" :
                                "Hesitation mode: pause (profile)") == 0);
         require(values[9].find("Hesitation tolerance: 0.35 (profile)") == 0);
+        require(values[10] == (common_compute_backend_uses_openmp() ?
+                "Generation mode: auto (default)" : "Generation mode: manual (profile)"));
 
         require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);
         values = ravi_tui_inference_settings(config, "focused", error);
@@ -123,6 +127,14 @@ static void settings_and_results() {
     require(uncertainty_roundtrip.reason == ravi_session_end_reason::token_uncertainty_limit);
     require(uncertainty_text.find("Token uncertainty exceeded") != std::string::npos);
     require(uncertainty_text.find("Maximum uncertainty") != std::string::npos);
+    require(uncertainty_roundtrip.generation_mode == "auto");
+    input.generation_mode = "manual";
+    input.permits_consumed = input.generated_tokens + 1;
+    require(ravi_session_result_from_json(ravi_session_result_to_json(input), output));
+    require(output.generation_mode == "manual" && output.permits_consumed == input.permits_consumed);
+    require(ravi_session_result_display(output, 0).find("Steps consumed") != std::string::npos);
+    input.permits_consumed = 0;
+    require(!ravi_session_result_from_json(ravi_session_result_to_json(input), output));
     require(ravi_session_generation_end_reason(true, 256, 1024) == ravi_session_end_reason::generation_end);
     require(ravi_session_generation_end_reason(false, 256, 1024) == ravi_session_end_reason::generation_token_limit);
     require(ravi_session_generation_end_reason(false, 1024, 256) == ravi_session_end_reason::context_limit);
@@ -1320,6 +1332,8 @@ int main(int argc, char ** argv) try {
         producer_status();
         pause_boundaries();
         pause_deadlines();
+    } else if (argc == 2 && std::string(argv[1]) == "--settings-and-results") {
+        settings_and_results();
     } else if (argc == 4 && std::string(argv[1]) == "--producer-owner-profile") {
         producer_backpressure(argv[2], argv[3], "owner_defaults_1024", true, false, false, true);
     } else if (argc == 4 && std::string(argv[1]) == "--producer-backpressure") {

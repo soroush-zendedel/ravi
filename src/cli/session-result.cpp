@@ -47,7 +47,7 @@ static ravi_session_end_reason reason_from_code(const std::string & code) {
 }
 
 std::string ravi_session_result_to_json(const ravi_session_result & result) {
-    return json({
+    json data({
         {"reason", reason_code(result.reason)},
         {"has_generated_tokens", result.has_generated_tokens},
         {"generated_tokens", result.generated_tokens},
@@ -58,7 +58,12 @@ std::string ravi_session_result_to_json(const ravi_session_result & result) {
         {"has_hesitation_max", result.has_hesitation_max},
         {"hesitation_max", result.hesitation_max},
         {"hesitation_scored", result.hesitation_scored},
-    }).dump();
+    });
+    if (result.generation_mode == "manual") {
+        data["generation_mode"] = result.generation_mode;
+        data["permits_consumed"] = result.permits_consumed;
+    }
+    return data.dump();
 }
 
 bool ravi_session_result_from_json(const std::string & value, ravi_session_result & result) {
@@ -73,6 +78,19 @@ bool ravi_session_result_from_json(const std::string & value, ravi_session_resul
     const auto generated_tokens = parsed.at("generated_tokens").get<int64_t>();
     const auto effective_limit = parsed.at("effective_limit").get<int64_t>();
     if (generated_tokens < 0 || effective_limit < 0) return false;
+    result.generation_mode = "auto";
+    result.permits_consumed = 0;
+    if (parsed.contains("generation_mode")) {
+        if (parsed.at("generation_mode") != "auto" && parsed.at("generation_mode") != "manual") return false;
+        result.generation_mode = parsed.at("generation_mode").get<std::string>();
+    }
+    if (parsed.contains("permits_consumed") != (result.generation_mode == "manual")) return false;
+    if (parsed.contains("permits_consumed")) {
+        if (!parsed.at("permits_consumed").is_number_integer()) return false;
+        const auto count = parsed.at("permits_consumed").get<int64_t>();
+        if (count < generated_tokens) return false;
+        result.permits_consumed = static_cast<size_t>(count);
+    }
     result.reason = reason_from_code(parsed.at("reason").get<std::string>());
     result.has_generated_tokens = parsed.at("has_generated_tokens").get<bool>();
     result.generated_tokens = static_cast<size_t>(generated_tokens);
@@ -136,6 +154,9 @@ std::string ravi_session_result_display(const ravi_session_result & result, int 
             break;
     }
     output += '\n';
+    if (result.generation_mode == "manual") {
+        output += "Manual generation · Steps consumed: " + std::to_string(result.permits_consumed) + '\n';
+    }
     if (result.has_generated_tokens) {
         output += "Generated tokens: " + std::to_string(result.generated_tokens) + '\n';
     }

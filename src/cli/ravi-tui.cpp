@@ -480,9 +480,10 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
         {"Repeat penalty", decimal(params.sampling.penalty_repeat)},
         {"Hesitation mode", params.sampling.hesitation},
         {"Hesitation tolerance", decimal(params.sampling.hesitation_tolerance)},
+        {"Generation mode", params.manual_generation ? "manual" : "auto"},
     };
     const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size",
-        "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance"};
+        "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--generation-mode"};
     std::vector<std::string> entries;
     entries.reserve(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -494,12 +495,19 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
 static void inference_screen(tui_terminal & terminal, ravi_configuration & config) {
     auto active = ensure_profile(terminal, config);
     if (!active) return;
-    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance"};
-    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1"};
+    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--generation-mode"};
+    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1", "Generation mode auto|manual"};
     for (;;) {
         std::string error;
         std::vector<std::string> entries = ravi_tui_inference_settings(config, *active, error);
         if (!error.empty()) {
+            if (setting(config, *active, "--generation-mode", "auto") == "manual") {
+                auto action = select_menu(terminal, "Manual generation",
+                        "Check Human policy, both polls zero, local text model and terminal output.",
+                        {"Switch to automatic generation", "Back"});
+                if (action && *action == 0) update_setting(terminal, config, "--generation-mode", "auto");
+                return;
+            }
             show_message("Inference settings", error);
             return;
         }
@@ -672,7 +680,8 @@ int ravi_tui_run(std::string & profile_name) {
             const std::string backend = common_compute_backend_uses_openmp() ? "OpenMP" : "Persistent CPU workers";
             if (policy == "human" && common_compute_backend_uses_openmp()) policy += " (unsupported by this build)";
             const std::string status = "Saved profile: " + selected + "  ·  Model: " + base_model + "  ·  Output: " +
-                output_label(config) + "  ·  Compute: " + policy + "  ·  Backend: " + backend;
+                output_label(config) + "  ·  Compute: " + policy + "  ·  Backend: " + backend +
+                "  ·  Generation: " + setting(config, config.selected_profile, "--generation-mode", "auto");
             auto choice = select_menu(terminal, "The Human Interface", status,
                 {"Start session", "Select model", "Profiles", "Compute settings", "Inference settings", "Output settings", "Model directories", "Diagnostics", "Quit"});
             if (!choice || *choice == 8 || tui_interrupted) break;
@@ -691,6 +700,14 @@ int ravi_tui_run(std::string & profile_name) {
                 if (setting(config, config.selected_profile, "--model", "").empty()) {
                     show_message("Start session", "The selected profile has no model. Select a local GGUF model first.");
                     continue;
+                }
+                if (setting(config, config.selected_profile, "--generation-mode", "auto") == "manual") {
+                    std::string error;
+                    ravi_tui_inference_settings(config, config.selected_profile, error);
+                    if (!error.empty()) {
+                        show_message("Start session", "Manual generation needs Human policy, both polls zero and local terminal text chat.");
+                        continue;
+                    }
                 }
                 profile_name = config.selected_profile;
                 start = true;

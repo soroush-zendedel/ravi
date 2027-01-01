@@ -29,7 +29,9 @@ std::string cli_client::get(const std::string & path) {
     auto [cli, parts] = common_http_client(server_base);
     cli.set_read_timeout(CLI_HTTP_READ_TIMEOUT_SEC, 0);
     auto path_with_model = path + (model.empty() ? "" : ("?model=" + model));
-    auto res = cli.Get(join_path(parts, path_with_model));
+    httplib::Headers headers;
+    if (!session_key.empty()) headers.emplace("Authorization", "Bearer " + session_key);
+    auto res = cli.Get(join_path(parts, path_with_model), headers);
     if (!res) {
         throw std::runtime_error("failed to connect to " + server_base + ": " + httplib::to_string(res.error()));
     }
@@ -90,6 +92,7 @@ std::string cli_client::post_sse(const std::string & path,
     };
 
     httplib::Headers headers = {{"Accept", "text/event-stream"}};
+    if (!session_key.empty()) headers.emplace("Authorization", "Bearer " + session_key);
     auto res = cli.Post(join_path(parts, path), headers, body, "application/json", receiver);
 
     if (!res) {

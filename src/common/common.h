@@ -541,6 +541,8 @@ struct common_params {
 
     common_compute_settings compute;
     bool show_compute_config = false;
+    bool manual_generation = false;
+    struct common_manual_step * manual_step = nullptr; // managed CLI only, lives through server shutdown
     std::string profile_name;
 
     ggml_backend_sched_eval_callback cb_eval = nullptr;

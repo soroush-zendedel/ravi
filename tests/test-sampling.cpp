@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "llama.h"
 #include "../src/common/sampling.h"
+#include "../src/common/manual-step.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -338,6 +339,32 @@ static void test_perf() {
 }
 
 int main(void) {
+    common_manual_step step;
+    step.begin_turn();
+    GGML_ASSERT(!step.try_consume() && !step.offer(0));
+    const auto first = step.arm();
+    GGML_ASSERT(step.offer(first) && !step.offer(first));
+    step.update_blockers(true, true);
+    step.update_blockers(false, true);
+    GGML_ASSERT(!step.try_consume() && !step.arm());
+    step.update_blockers(true, false);
+    GGML_ASSERT(!step.arm());
+    step.update_blockers(false, false);
+    GGML_ASSERT(!step.offer(first) && step.offer(step.arm()));
+    GGML_ASSERT(step.try_consume() && !step.try_consume() && !step.arm());
+    step.record_commit(false);
+    GGML_ASSERT(step.consumed == 1 && step.committed == 1);
+    GGML_ASSERT(step.offer(step.arm()) && step.try_consume());
+    step.record_commit(true);
+    GGML_ASSERT(step.consumed == 2 && step.committed == 1 && !step.arm());
+    step.begin_turn();
+    GGML_ASSERT(step.consumed == 0 && step.committed == 0 && !step.offer(first));
+    GGML_ASSERT(step.offer(step.arm()));
+    step.cancelled = true;
+    GGML_ASSERT(!step.try_consume());
+    step.end();
+    GGML_ASSERT(!step.try_consume() && !step.arm());
+
     GGML_ASSERT(!common_hesitation_exceeds_tolerance(0.5f, 0.5f));
     GGML_ASSERT(common_hesitation_exceeds_tolerance(std::nextafter(0.5f, 1.0f), 0.5f));
     GGML_ASSERT(!common_hesitation_exceeds_tolerance(std::numeric_limits<float>::quiet_NaN(), 0.5f));
