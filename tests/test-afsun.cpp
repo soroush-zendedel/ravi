@@ -48,8 +48,9 @@ static void settings_and_results() {
         ravi_configuration_save(config, ravi_configuration_path());
         std::string error;
         auto values = ravi_tui_inference_settings(config, "focused", error);
-        require(error.empty() && values.size() == 11);
-        require(values[10] == "Generation mode: auto (default)");
+        require(error.empty() && values.size() == 12);
+        require(values[10] == "Expression seed: 18 (default)");
+        require(values[11] == "Generation mode: auto (default)");
         require(values[0].find("Context size: ") == 0 && values[0].find(" (default)") != std::string::npos);
         require(values[1].find("Generation token limit: ") == 0 && values[1].find(" (default)") != std::string::npos);
         require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
@@ -73,8 +74,13 @@ static void settings_and_results() {
         require(values[8].find(common_compute_backend_uses_openmp() ? "Hesitation mode: observe (profile)" :
                                "Hesitation mode: pause (profile)") == 0);
         require(values[9].find("Hesitation tolerance: 0.35 (profile)") == 0);
-        require(values[10] == (common_compute_backend_uses_openmp() ?
+        require(values[10] == "Expression seed: 18 (default)");
+        require(values[11] == (common_compute_backend_uses_openmp() ?
                 "Generation mode: auto (default)" : "Generation mode: manual (profile)"));
+        config.profiles.at("focused").settings["--seed"] = "37";
+        ravi_configuration_save(config, ravi_configuration_path());
+        values = ravi_tui_inference_settings(config, "focused", error);
+        require(error.empty() && values[10] == "Expression seed: 37 (profile)");
 
         require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);
         values = ravi_tui_inference_settings(config, "focused", error);

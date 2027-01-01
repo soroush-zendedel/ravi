@@ -840,6 +840,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             throw std::invalid_argument(error);
         }
         params.profile_name = selected_profile;
+        if (ctx_arg.ex == LLAMA_EXAMPLE_CLI &&
+                !config.profiles.at(selected_profile).settings.count("--seed")) {
+            params.sampling.seed = 18;
+        }
     }
 
     // handle environment variables
@@ -2164,9 +2168,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-s", "--seed"}, "SEED",
-        string_format("RNG seed (default: %d, use random seed for %d)", params.sampling.seed, LLAMA_DEFAULT_SEED),
+        string_format("RNG seed (default: %d, use random seed for %d, or enter random)", params.sampling.seed, LLAMA_DEFAULT_SEED),
         [](common_params & params, const std::string & value) {
-            params.sampling.seed = std::stoul(value);
+            if (value == "random") {
+                params.sampling.seed = LLAMA_DEFAULT_SEED;
+                return;
+            }
+            size_t used = 0;
+            const unsigned long seed = std::stoul(value, &used);
+            if (used != value.size() || seed > UINT32_MAX) {
+                throw std::invalid_argument("seed must be an unsigned 32-bit integer or random");
+            }
+            params.sampling.seed = static_cast<uint32_t>(seed);
         }
     ).set_sampling());
     add_opt(common_arg(

@@ -480,10 +480,11 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
         {"Repeat penalty", decimal(params.sampling.penalty_repeat)},
         {"Hesitation mode", params.sampling.hesitation},
         {"Hesitation tolerance", decimal(params.sampling.hesitation_tolerance)},
+        {"Expression seed", params.sampling.seed == LLAMA_DEFAULT_SEED ? "random" : std::to_string(params.sampling.seed)},
         {"Generation mode", params.manual_generation ? "manual" : "auto"},
     };
     const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size",
-        "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--generation-mode"};
+        "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--seed", "--generation-mode"};
     std::vector<std::string> entries;
     entries.reserve(values.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -495,8 +496,8 @@ std::vector<std::string> ravi_tui_inference_settings(const ravi_configuration & 
 static void inference_screen(tui_terminal & terminal, ravi_configuration & config) {
     auto active = ensure_profile(terminal, config);
     if (!active) return;
-    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--generation-mode"};
-    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1", "Generation mode auto|manual"};
+    const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance", "--seed", "--generation-mode"};
+    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1", "Expression seed integer or random", "Generation mode auto|manual"};
     for (;;) {
         std::string error;
         std::vector<std::string> entries = ravi_tui_inference_settings(config, *active, error);

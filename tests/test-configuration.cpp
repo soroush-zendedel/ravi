@@ -165,6 +165,29 @@ int main() {
     assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_params));
     assert(!legacy_params.output_afsun); // selected profile is never implicitly applied to legacy CLI calls
     assert(!legacy_params.manual_generation);
+    common_params profile_seed;
+    assert(parse_args({"ravi", "--offline", "--profile", "human"}, profile_seed));
+    assert(profile_seed.sampling.seed == 18);
+    common_params saved_seed;
+    human_settings["--seed"] = "37";
+    assert(ravi_configuration_set_profile(loaded, "saved-seed", human_settings, false, error));
+    ravi_configuration_save(loaded, config_path);
+    auto reloaded = ravi_configuration_load(config_path);
+    common_params saved_seed_params;
+    assert(ravi_configuration_apply_profile(reloaded, "saved-seed", saved_seed_params, LLAMA_EXAMPLE_CLI, error));
+    assert(saved_seed_params.sampling.seed == 37);
+    common_params seed_override;
+    assert(parse_args({"ravi", "--offline", "--profile", "human", "--seed", "91"}, seed_override));
+    assert(seed_override.sampling.seed == 91);
+    common_params random_override;
+    assert(parse_args({"ravi", "--offline", "--profile", "human", "--seed", "random"}, random_override));
+    assert(random_override.sampling.seed == LLAMA_DEFAULT_SEED);
+    common_params legacy_seed;
+    assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_seed));
+    assert(legacy_seed.sampling.seed == LLAMA_DEFAULT_SEED);
+    common_params invalid_seed;
+    assert(!parse_args({"ravi", "--offline", "-m", "legacy.gguf", "--seed", "4294967296"}, invalid_seed));
+
     common_params manual;
     bool supported = parse_args({"ravi", "--offline", "--profile", "step"}, manual);
     assert(supported == !common_compute_backend_uses_openmp());
