@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -138,10 +139,15 @@ bool afsun_output::ready(clock::time_point deadline) {
     fail("interrupted", afsun_failure_kind::user_cancellation);
 }
 
-void afsun_output::check() {
+void afsun_output::check(const std::function<void(bool)> & state_changed) {
     bool waiting = false;
-    do {
+    for (;;) {
         service();
+        if (state_changed && producer_status_negotiated &&
+                (!producer_status_reported || reported_state != (paused ? "paused" : "generating"))) {
+            state_changed(paused);
+            continue;
+        }
         if (!paused) {
             return;
         }
@@ -150,7 +156,7 @@ void afsun_output::check() {
             waiting = true;
         }
         ready(wakeup(clock::time_point::max()));
-    } while (true);
+    }
 }
 
 void afsun_output::send_request(const json & request) {
@@ -262,9 +268,7 @@ bool afsun_output::control(const json & reply) {
         if (!negotiated || !probing || reply.contains("session") || reply.contains("accepted") ||
                 reply.contains("complete") || reply.contains("closed") ||
                 reply.at("capabilities") != std::vector<std::string>{"text"} ||
-                !reply.contains("features") || reply.at("features") != (producer_controls_required
-                    ? std::vector<std::string>{"pause_resume", "producer_controls"}
-                    : std::vector<std::string>{"pause_resume"}) ||
+                !reply.contains("features") || reply.at("features") != negotiated_features ||
                 !count_is(reply, "max_chars", max_chars) || !count_is(reply, "max_line_bytes", max_line) ||
                 !count_is(reply, "max_in_flight", 1) || !reply.contains("state") ||
                 reply.at("state") != (paused ? "paused" : "running")) {
@@ -280,6 +284,52 @@ std::vector<int> afsun_output::take_tolerance_directions() {
     std::vector<int> result;
     result.swap(tolerance_directions);
     return result;
+}
+
+void afsun_output::report_producer_status(double tolerance, std::optional<double> uncertainty, const char * state) {
+    if (!producer_status_negotiated) return;
+    if (!std::isfinite(tolerance) || tolerance < 0.0 || tolerance > 1.0 ||
+            (uncertainty && (!std::isfinite(*uncertainty) || *uncertainty < 0.0 || *uncertainty > 1.0)) ||
+            (strcmp(state, "generating") && strcmp(state, "paused") && strcmp(state, "idle"))) {
+        fail("invalid producer status");
+    }
+    if (producer_status_reported && reported_tolerance == tolerance && reported_uncertainty == uncertainty && reported_state == state) return;
+    producer_status_pending = true;
+    const auto deadline = clock::now() + seconds(10);
+    while (probing) {
+        liveness();
+        json reply;
+        if (read_frame(reply)) {
+            if (!control(reply)) fail("unsolicited reply");
+            continue;
+        }
+        if (clock::now() >= deadline) fail("liveness timeout", afsun_failure_kind::timeout);
+        ready(wakeup(deadline));
+    }
+    json request = {{"v", 1}, {"op", "producer_status"}, {"session", session},
+                    {"tolerance", tolerance}, {"state", state}};
+    if (uncertainty) request["uncertainty"] = *uncertainty;
+    send_request(request);
+    const auto status_deadline = clock::now() + seconds(5);
+    for (;;) {
+        liveness();
+        json reply;
+        if (read_frame(reply)) {
+            if (control(reply)) continue;
+            if (reply.size() == 3 && count_is(reply, "v", 1) && reply.at("ok") == true &&
+                    reply.contains("accepted") && reply.at("accepted") == true) {
+                producer_status_reported = true;
+                reported_tolerance = tolerance;
+                reported_uncertainty = uncertainty;
+                reported_state = state;
+                producer_status_pending = false;
+                return;
+            }
+            fail("invalid producer status acknowledgement");
+        }
+        if (clock::now() >= status_deadline) fail("producer status acknowledgement timeout", afsun_failure_kind::timeout);
+        ready(wakeup(status_deadline));
+    }
 }
 
 void afsun_output::wait_for_event() {
@@ -308,7 +358,7 @@ void afsun_output::liveness() {
     if (probing && now >= probe_deadline) {
         fail("liveness timeout", afsun_failure_kind::timeout);
     }
-    if (!probing && now >= next_probe) {
+    if (!probing && !producer_status_pending && now >= next_probe) {
         send_request({{"v", 1}, {"op", "capabilities"}, {"session", session}});
         probing = true;
         next_probe = now + seconds(15);
@@ -365,6 +415,7 @@ json afsun_output::receive(int timeout, bool completion) {
 void afsun_output::authorize(const std::string & device, const std::string & layout) {
     std::vector<std::string> requested_features{"pause_resume"};
     if (producer_controls_required) requested_features.push_back("producer_controls");
+    requested_features.push_back("producer_status");
     json request = {{"v", 1}, {"op", "open"}, {"capability", "text"},
                     {"features", requested_features}};
     if (!device.empty()) {
@@ -416,12 +467,25 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
         fail("unexpected text grant");
     }
     if (grant.contains("features")) {
-        if (grant.at("features") != requested_features ||
-                !request.contains("features") || !grant.contains("state") || grant.at("state") != "running") {
+        const auto features = grant.at("features");
+        if (!features.is_array() || !grant.contains("state") || grant.at("state") != "running") {
             fail("Afsun did not grant the requested session controls");
         }
+        negotiated_features.clear();
+        for (const auto & feature : features) {
+            if (!feature.is_string()) fail("invalid granted features");
+            auto name = feature.get<std::string>();
+            if (std::find(requested_features.begin(), requested_features.end(), name) == requested_features.end() ||
+                    std::find(negotiated_features.begin(), negotiated_features.end(), name) != negotiated_features.end())
+                fail("invalid granted features");
+            negotiated_features.push_back(name);
+        }
+        if (negotiated_features.empty() || negotiated_features.front() != "pause_resume" ||
+                (producer_controls_required && std::find(negotiated_features.begin(), negotiated_features.end(), "producer_controls") == negotiated_features.end()))
+            fail("Afsun did not grant the requested session controls");
         negotiated = true;
-        producer_controls_negotiated = producer_controls_required;
+        producer_controls_negotiated = std::find(negotiated_features.begin(), negotiated_features.end(), "producer_controls") != negotiated_features.end();
+        producer_status_negotiated = std::find(negotiated_features.begin(), negotiated_features.end(), "producer_status") != negotiated_features.end();
         next_probe = clock::now() + seconds(15);
     } else if (producer_controls_required) {
         fail("Afsun did not negotiate required producer_controls capability");

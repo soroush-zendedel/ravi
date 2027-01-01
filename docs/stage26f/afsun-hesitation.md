@@ -1,76 +1,83 @@
-# Stage 26F-B — Live Afsun hesitation control
+# Stage 26F-D — Live Afsun inference feedback
 
-Ravi's Afsun output adapter now supports the existing `pause` hesitation mode.
-It requests `pause_resume` and `producer_controls` in one open negotiation when
-Pause is selected. The grant and liveness replies must contain the exact
-requested capabilities before the session is eligible to emit text. A daemon
-that rejects or omits either capability fails before Ravi asks the user to
-focus the target editor. Pause never falls back to legacy output. Other modes
-retain the existing pause/resume negotiation and fresh-connection legacy
-fallback.
+Ravi's Afsun text-session adapter optionally negotiates `producer_status` along
+with `pause_resume` and, when Pause hesitation is selected,
+`producer_controls`. The status feature is optional: Ravi only uses it when the
+authorized grant echoes it. A grant may omit `producer_status`; live tolerance
+controls and generation continue without notification feedback. Status is
+independent of producer controls and pause/resume.
 
-The adapter accepts only the authorized
-`producer_control` / `inference_tolerance` events with `up` or `down` direction.
-It uses the existing Afsun session socket and liveness probe. Event turns are
-queued by the existing reader, then applied at safe producer boundaries using
-the Stage 26E adjustment rule: 0.05 per event, clamped to 0..1. Values live in
-the active session and do not write back to the selected profile.
+Status requests use the authorized text-session connection and have this
+schema (optional fields are omitted when unavailable):
 
-At a hesitation boundary, Ravi retains the sampler's pending raw distribution
-and uncertainty score. It waits without decoding or applying the sampler chain,
-continues servicing cancellation, revocation, disconnect, and liveness, and
-resumes through the existing pending-distribution path once the score is
-permitted. Afsun operator pause remains independent: tolerance changes cannot
-clear it, and a running session state cannot bypass an uncertainty pause.
-Current uncertainty and active tolerance are reported on stderr and in the
-existing final session diagnostics. No diagnostic text is sent as keyboard
-input.
+```json
+{"v":1,"op":"producer_status","session":"SESSION","tolerance":0.7,"uncertainty":0.6917,"state":"generating"}
+```
+
+Tolerance is the authoritative active value. Uncertainty is included only
+while the sampler has a current pending score; resolved scores are not reused.
+State is `generating`, `paused`, or `idle`. Ravi omits `generation` because its
+meaning is not established. Status requests are newline terminated and limited
+to 2048 bytes. Status acknowledgements are matched separately from text
+acceptance/completion and liveness replies. The adapter continues to service
+pause, control, revocation, and liveness events while awaiting acknowledgement.
+It sends no duplicate unchanged snapshot and does not report each token.
+
+Tolerance control events remain applied at producer boundaries using the
+Stage 26E adjustment rule: 0.05 per event, clamped to 0..1. The sampler's
+pending distribution and uncertainty are retained during hesitation pause.
+Operator pause remains independent; a tolerance change cannot clear it.
+Tolerance changes stay in active session state and do not write to a profile.
+Feedback does not alter sampling, context/KV state, thresholds, or typing pace.
 
 Pause keeps the existing Human compute policy and blocking-wait requirements:
 the build must support the non-OpenMP persistent-worker runtime, and both
 decode and prefill polling must be zero. CLI and profile settings use the
 existing `--hesitation` and `--hesitation-tolerance` options; the TUI's
-Inference settings resolver already exposes both. `off` remains the default.
+Inference settings resolver exposes both. `off` remains the default.
 
 ## Focused validation
 
-From the repository root, run the existing focused targets in the Human build:
+From the repository root, run the existing targets in the Human build:
 
 ```sh
 cmake --build build/human --target ravi test-afsun test-configuration test-sampling -j2
 ctest --test-dir build/human --output-on-failure -R '^(test-afsun|test-configuration|test-sampling)$'
 ```
 
-The mock Afsun test checks combined capability negotiation, safe rejection
-without a fallback connection, typed tolerance control delivery while the
-operator pause remains active, and independent operator resume handling. The
-configuration and sampling tests cover profile-resolved Pause options,
-Human-policy gating, and the shared tolerance step/clamp rules. Existing Afsun
-mock cases continue to cover legacy negotiation, typing-speed completion,
-pause/resume, revocation, cancellation, disconnect, and liveness.
+The mock Afsun tests cover feature request/grant handling, exact status request
+fields, pending uncertainty, state feedback, asynchronous state and revocation
+while awaiting a status acknowledgement, optional-feature compatibility,
+producer controls, and existing output lifecycle behavior. Configuration and
+sampling tests cover profile-resolved Pause options, Human-policy gating, and
+the shared tolerance adjustment rules. Deterministic generation behavior
+remains covered by the existing sampling and Afsun regression cases.
+
+Known limitation: feedback is sent only at safe producer boundaries and keeps
+no history. If events arrive while a request is awaiting its acknowledgement,
+the adapter services them and the producer applies queued tolerance controls
+at its next boundary. Ravi does not assign a generation identifier.
 
 ## Physical owner validation
 
 Set `MODEL` to the existing local GGUF used for Stage 26E. Start the local
-Afsun daemon normally with producer controls enabled, then run these commands
-from the repository root. For the pause command, approve the displayed Ravi
-session in Afsun, focus an empty editor within the displayed eight-second
-window, and use the Afsun remote dial to send `inference_tolerance` `up` or
-`down` events. The dial already limits events to eight per one-second session
-window; Ravi applies every accepted event in order.
+Afsun daemon with producer controls and status support enabled. Approve the
+displayed Ravi session and focus an empty editor within the displayed
+eight-second window. Use the Afsun remote dial to send `inference_tolerance`
+`up`/`down` events and verify the notification follows the confirmed active
+tolerance. Compare the visible output with the deterministic baseline.
 
 ```sh
 MODEL="$HOME/Desktop/tts-bench/models/qwen2.5-0.5b/qwen2.5-0.5b.gguf"
 
-# Deterministic baseline for visible-output comparison
+# Deterministic baseline
 build/human/bin/ravi -m "$MODEL" \
   -p 'List four colors as a comma-separated list.' \
   -n 24 --single-turn --simple-io --no-display-prompt \
   --temp 0 --seed 42 --compute-policy human \
   --output afsun --hesitation off
 
-# Pause at a low initial tolerance; send remote up events until the displayed
-# uncertainty is permitted. Compare the visible Afsun output with the baseline.
+# Pause at a low tolerance, then send remote up events until permitted
 build/human/bin/ravi -m "$MODEL" \
   -p 'List four colors as a comma-separated list.' \
   -n 24 --single-turn --simple-io --no-display-prompt \
@@ -78,15 +85,16 @@ build/human/bin/ravi -m "$MODEL" \
   --output afsun --hesitation pause --hesitation-tolerance 0
 ```
 
-To check that operator pause remains independent, send an Afsun pause while
-Ravi is waiting on uncertainty, raise tolerance until the score is permitted,
-and confirm output remains stopped until Afsun sends running. To check a
-decrease, lower tolerance while a pending score is retained and confirm that
-the same score remains displayed. To check unsupported-daemon safety, repeat
-the Pause command with an Afsun daemon that does not grant `producer_controls`;
-Ravi must fail before the focus countdown and must send no text. Repeat with
-`--hesitation off` to confirm legacy-compatible behavior.
+To verify independent operator pause, pause from Afsun while Ravi waits on
+uncertainty, raise tolerance until the score is permitted, and confirm output
+stays stopped until the operator resumes. Lower tolerance during a retained
+pending score and confirm the same current score is reported. Repeat against a
+daemon that grants producer controls but omits `producer_status`; output and
+live tolerance adjustment should continue without status notifications.
+Repeat with a daemon that does not grant required `producer_controls`; Ravi
+must fail before the focus countdown and send no text. Repeat the baseline
+with `--hesitation off` to check compatibility.
 
-The protocol contract file `docs/architecture/0022-native-text-streaming.md`
-was not present in this checkout. This implementation follows the event shape
-and negotiation requirements specified for Stage 26F-B.
+No changes were made to Afsun. The protocol contract file
+`docs/architecture/0022-native-text-streaming.md` is absent from this checkout;
+this work follows the Stage 26F-D contract provided for this change.

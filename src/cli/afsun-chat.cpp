@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <poll.h>
 #include <unistd.h>
 
@@ -61,7 +62,11 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     common_batch batch(ctx);
     llama_pos pos = 0;
     float active_tolerance = common_sampler_hesitation_tolerance(sampler);
-    auto apply_controls = [&]() {
+    auto report_status = [&](std::optional<double> uncertainty, const char * state) {
+        output.report_producer_status(active_tolerance, uncertainty, state);
+    };
+    auto apply_controls = [&](std::optional<double> uncertainty = std::nullopt) {
+        bool changed = false;
         for (const int direction : output.take_tolerance_directions()) {
             active_tolerance = common_hesitation_adjust_tolerance(active_tolerance, direction);
             common_sampler_set_hesitation_tolerance(sampler, active_tolerance);
@@ -69,10 +74,17 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
                 params.sampling.hesitation_active_tolerance->store(active_tolerance, std::memory_order_relaxed);
             }
             fprintf(stderr, "Afsun hesitation tolerance: %.2f\n", active_tolerance);
+            changed = true;
         }
+        if (changed) report_status(uncertainty, output.operator_paused() ? "paused" : "generating");
     };
     auto check = [&]() {
-        output.check();
+        output.check([&](bool paused) {
+            apply_controls();
+            auto uncertainty = common_sampler_hesitation_paused(sampler)
+                ? std::optional<double>{common_sampler_hesitation_score(sampler)} : std::optional<double>{};
+            report_status(uncertainty, paused ? "paused" : "generating");
+        });
         apply_controls();
     };
     auto decode = [&](llama_token * tokens, int n) {
@@ -185,16 +197,20 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
             break;
         }
         if (common_sampler_hesitation_paused(sampler)) {
+            report_status(common_sampler_hesitation_score(sampler), "paused");
             fprintf(stderr, "Afsun hesitation pause: uncertainty %.6f; active tolerance %.6f. Waiting for authorized remote tolerance control.\n",
                     common_sampler_hesitation_score(sampler), active_tolerance);
             while (!common_sampler_hesitation_pending_permitted(sampler) || output.operator_paused()) {
                 output.wait_for_event();
-                apply_controls();
+                apply_controls(common_sampler_hesitation_score(sampler));
+                report_status(common_sampler_hesitation_score(sampler),
+                              output.operator_paused() ? "paused" : "generating");
             }
             token = common_sampler_hesitation_resume_pending(sampler, ctx, -1);
             if (token == LLAMA_TOKEN_NULL) {
                 throw afsun_error("pending token distribution could not resume after hesitation pause");
             }
+            report_status(std::nullopt, output.operator_paused() ? "paused" : "generating");
             if (trace.enabled) trace.record("hesitation_resumed");
         }
         if (!llama_vocab_is_eog(vocab, token)) {
@@ -325,6 +341,7 @@ int afsun_run(common_params & params, ravi_session_result * result) {
         output.require_producer_controls(params.sampling.hesitation == "pause");
         output.authorize(params.afsun_device, params.afsun_layout);
         output.focus();
+        output.report_producer_status(common_sampler_hesitation_tolerance(sampler.get()), std::nullopt, "generating");
         // CPU worker 0 services the same adapter synchronously while this
         // producer waits in decode. It aborts only for terminal cancellation.
         llama_set_abort_callback(ctx, [](void * data) {
@@ -337,6 +354,7 @@ int afsun_run(common_params & params, ravi_session_result * result) {
             throw;
         }
         llama_set_abort_callback(ctx, nullptr, nullptr);
+        output.report_producer_status(common_sampler_hesitation_tolerance(sampler.get()), std::nullopt, "idle");
         output.finish();
         return 0;
     } catch (const afsun_error & e) {

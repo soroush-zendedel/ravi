@@ -174,8 +174,8 @@ struct endpoint {
         require(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
         json expected = {{"v", 1}, {"op", "open"}, {"capability", "text"}};
         if (features) {
-            expected["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls"}
-                                             : std::vector<std::string>{"pause_resume"};
+            expected["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls", "producer_status"}
+                                             : std::vector<std::string>{"pause_resume", "producer_status"};
         }
         if (overrides) {
             expected["device"] = "mock";
@@ -192,8 +192,8 @@ struct endpoint {
                       {"capabilities", std::vector<std::string>{"text"}}, {"max_chars", 64},
                       {"max_in_flight", 1}, {"max_line_bytes", 2048}};
         if (negotiated) {
-            reply["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls"}
-                                          : std::vector<std::string>{"pause_resume"};
+            reply["features"] = producer ? std::vector<std::string>{"pause_resume", "producer_controls", "producer_status"}
+                                          : std::vector<std::string>{"pause_resume", "producer_status"};
             reply["state"] = paused ? "paused" : "running";
         }
         if (probe) { reply.erase("session"); }
@@ -512,6 +512,89 @@ static void producer_controls() {
         if (std::string(mode) == "revoked") require(error == "authorization_revoked");
         if (std::string(mode) == "interrupted") require(error == "interrupted");
         if (std::string(mode) == "disconnected") require(error == "session disconnected");
+    }
+}
+
+static void producer_status() {
+    printf("producer status feedback\n");
+    {
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        std::promise<void> reported;
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.require_producer_controls(true);
+            out.authorize("", "");
+            require(out.producer_status_supported());
+            out.report_producer_status(0.7, 0.6917, "paused");
+            require(out.operator_paused());
+            require(out.take_tolerance_directions() == std::vector<int>{1, -1, 1});
+            reported.set_value();
+            out.report_producer_status(0.7, 0.6917, "paused"); // unchanged snapshots are suppressed
+            out.report_producer_status(0.75, std::nullopt, "generating");
+            return std::string("success");
+        });
+        peer.start(false, true, true, true);
+        peer.grant(false, true, false, false, true);
+        auto request = peer.read_request();
+        const auto first_status = json({{"v", 1}, {"op", "producer_status"}, {"session", "token"},
+                                        {"tolerance", 0.7}, {"uncertainty", 0.6917}, {"state", "paused"}});
+        require(request.size() == 6 && request.at("v") == 1 && request.at("op") == "producer_status" &&
+                request.at("session") == "token" && request.at("tolerance").get<double>() == 0.7 &&
+                request.at("uncertainty").get<double>() == 0.6917 && request.at("state") == "paused");
+        peer.state(true);
+        for (const char * direction : {"up", "down", "up"}) {
+            peer.send_line(json({{"v", 1}, {"ok", true}, {"event", "producer_control"},
+                {"control", {{"type", "inference_tolerance"}, {"direction", direction}}}}).dump() + "\n");
+        }
+        peer.send_line(json({{"v", 1}, {"ok", true}, {"accepted", true}}).dump() + "\n");
+        require(reported.get_future().wait_for(seconds(3)) == std::future_status::ready);
+        request = peer.read_request();
+        require(request.size() == 5 && request.at("v") == 1 && request.at("op") == "producer_status" &&
+                request.at("session") == "token" && request.at("tolerance").get<double>() == 0.75 &&
+                request.at("state") == "generating" && !request.contains("uncertainty"));
+        peer.send_line(json({{"v", 1}, {"ok", true}, {"accepted", true}}).dump() + "\n");
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get() == "success");
+    }
+    {
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.authorize("", "");
+            require(!out.producer_status_supported());
+            out.report_producer_status(0.5, std::nullopt, "generating");
+            return std::string("success");
+        });
+        peer.start();
+        peer.send_line(json({{"v", 1}, {"ok", true}, {"session", "token"}, {"layout", "us"},
+            {"capabilities", std::vector<std::string>{"text"}}, {"max_chars", 64},
+            {"max_in_flight", 1}, {"max_line_bytes", 2048},
+            {"features", std::vector<std::string>{"pause_resume"}}, {"state", "running"}}).dump() + "\n");
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get() == "success");
+        char byte;
+        require(recv(peer.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0); // EOF, with no unsupported request
+    }
+    {
+        endpoint peer;
+        std::atomic<bool> interrupted{false};
+        auto client = std::async(std::launch::async, [&]() {
+            afsun_output out(interrupted);
+            out.require_producer_controls(true);
+            try {
+                out.authorize("", "");
+                out.report_producer_status(0.5, std::nullopt, "generating");
+                return std::string("unexpected success");
+            } catch (const afsun_error & e) { return std::string(e.what()); }
+        });
+        peer.start(false, true, true, true);
+        peer.grant(false, true, false, false, true);
+        require(peer.read_request().at("op") == "producer_status");
+        peer.error("authorization_revoked");
+        require(client.wait_for(seconds(3)) == std::future_status::ready);
+        require(client.get() == "authorization_revoked");
     }
 }
 
@@ -1220,6 +1303,7 @@ int main(int argc, char ** argv) try {
         protocol();
         negotiation();
         producer_controls();
+        producer_status();
         pause_boundaries();
         pause_deadlines();
     } else if (argc == 4 && std::string(argv[1]) == "--producer-owner-profile") {
