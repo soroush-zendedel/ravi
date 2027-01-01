@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 
 // The producer owns all transitions. The managed CLI can read counts even
 // when cancellation prevents a final usage event from reaching the client.
@@ -33,7 +34,7 @@ struct common_manual_step {
 
     uint64_t arm() {
         if (!active || blocked() || cancelled || selecting) return 0;
-        if (!ready) ready = ++sequence;
+        if (!ready && sequence != std::numeric_limits<uint64_t>::max()) ready = ++sequence;
         return ready;
     }
 

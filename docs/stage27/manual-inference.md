@@ -49,7 +49,7 @@ A terminal supplies bytes and cannot distinguish a physical key press from syste
 
 ## Runtime limits
 
-Manual mode needs a TTY on stdin, a local decoder-only text model, one managed slot and non-OpenMP Human workers with both effective polling levels at zero. Remote servers, backend sampling, speculative decoding, media, context shifting and manual Afsun output are rejected. A private per-run credential on the existing local CLI server prevents unrelated requests from taking the terminal slot. No public HTTP stepping API is added.
+Manual mode needs a local decoder-only text model, one managed slot and non-OpenMP Human workers with both effective polling levels at zero. Remote servers, backend sampling, speculative decoding, media and context shifting are rejected. Terminal manual generation remains unchanged. Manual Afsun generation uses the native text producer and the same permit gate. A private per-run credential on the existing local CLI server prevents unrelated requests from taking the terminal slot. No public HTTP stepping API is added.
 
 The slot uses blocking `poll` with a 250 ms cancellation check. It keeps the existing stream start marker and SSE keepalives. No new worker, background generation or deliberation is involved. Asynchronous terminal rendering may trail commitment. End-to-end CLI timing includes the operator's wait. It is unsuitable as an inference benchmark.
 
@@ -69,7 +69,7 @@ ctest --test-dir build/openmp --output-on-failure -R '^(test-sampling|test-confi
 build/openmp/bin/test-afsun --settings-and-results
 ```
 
-Both builds passed the focused C++ checks, including backend-aware Human validation, profile overrides, gate transitions, TUI settings and structured result compatibility. The settings-only invocation uses the existing test host without opening an Afsun socket. The opt-in Python PTY check uses the standard library, local Qwen2.5-0.5B vocabulary and synthetic prompts. It reads verbose logs in temporary files. No downloads are needed.
+The Human build passed the focused sampling and configuration checks and the Afsun settings, protocol and deadline tests. The OpenMP build passed configuration checks that preserve Human-policy rejection and the Afsun settings-only check. The settings-only invocation uses the existing test host without opening an Afsun socket. The opt-in Python PTY check uses the standard library, local Qwen2.5-0.5B vocabulary and synthetic prompts. It reads verbose logs in temporary files. No downloads are needed.
 
 | Local Human observation | Result |
 | --- | --- |
@@ -81,6 +81,38 @@ Both builds passed the focused C++ checks, including backend-aware Human validat
 
 These results cover the local model and simulated terminal. Physical terminal ergonomics and owner TUI validation remain open. The checks did not exercise a full transport outage or long-duration waits.
 
-## Deferred to 27B
+## Stage 27B-B — native Afsun stepping
 
-Afsun's synchronous producer must adapt the same gate before selection and preserve its existing output completion boundary. A separately negotiated step capability, session-specific readiness IDs, disposition feedback and physical binding approval are still required. Stage 27A sends no manual events or new fields to Afsun. Existing automatic text sessions retain their current negotiation and restrictions.
+Manual Afsun requests all four native text features in one `open`: `pause_resume`, `producer_controls`, `producer_status`, and `manual_step_v1`. Afsun must grant all four. Missing or partial support ends the session before the focus delay, prefill or output; Ravi does not retry legacy or switch to automatic generation. Automatic Afsun keeps its previous feature negotiation and legacy fallback.
+
+At a ready boundary Ravi reports `producer_status` with the configured tolerance, optional uncertainty, the existing producer state, and a `manual` object. For example:
+
+```json
+{"v":1,"op":"producer_status","session":"SESSION","tolerance":0.66,"state":"paused","manual":{"phase":"waiting","committed":6,"ready_id":7}}
+```
+
+`waiting` and `blocked` map to producer state `paused`; `generating` and `output` map to `generating`; `idle` maps to `idle`. Every manual-session snapshot includes `manual`. `committed` counts selected non-EOG tokens, including tokens that produce no visible bytes. `ready_id` is a fresh positive unsigned 64-bit ID and appears only in `waiting`. `last_id` and `result` appear together after a request is resolved; `result` is `accepted` or `discarded`. `tolerance_enabled` appears as `true` only for hesitation Pause sessions. Status requests retain their accepted ACK. Afsun asks for one selection with:
+
+```json
+{"v":1,"ok":true,"event":"producer_control","control":{"type":"token_step","ready_id":7}}
+```
+
+The ID authorizes one sampler selection. It does not authorize text completion or another selection. Ravi reports the selection, then sends visible text through the existing one-chunk acceptance and completion path before decoding the continuation and advertising another ID. Pause, tolerance and cancellation invalidate a pending opportunity; tolerance or operator resume never supplies a permit. Requests received while busy or with a stale ID are discarded, and queued events cannot become future generation credit.
+
+The owner should have the Stage 27B-A Afsun build running with its authorized external text producer available. In a second terminal, run:
+
+```sh
+cd ~/ravi
+MODEL="$HOME/Desktop/tts-bench/models/qwen2.5-0.5b/qwen2.5-0.5b.gguf"
+build/human/bin/ravi --offline -m "$MODEL" \
+    -p 'List four colors as a comma-separated list.' \
+    --output afsun --generation-mode manual --compute-policy human \
+    --poll 0 --poll-batch 0 -c 1024 -t 2 -tb 2 -n 12 --temp 0 --seed 42
+build/human/bin/ravi tui
+```
+
+Approve the displayed device, layout and code in Afsun, then focus an empty editor during Ravi's focus interval. Confirm that text stays unchanged while `waiting` is shown, one physical step advances one committed token, and another readiness ID appears only after the output chunk completes. Try physical pause followed by resume and verify the old ID no longer works. For hesitation Pause, lower tolerance and confirm `blocked` with no selection; restore tolerance and confirm a new ID still needs a physical step. Check cancellation and revocation while waiting. In the TUI command, select Human compute, Afsun output and Manual generation. Reopen the profile after the run: output and generation settings may persist, but readiness and permits must not.
+
+For a local exact-token check, set `RAVI_AFSUN_TRACE_TOKEN_IDS=1` for one automatic and one manual run with identical prompt, seed and sampling settings; compare the `AFSUN_TOKEN_ID` lines. Token IDs go to stderr only when this variable is explicitly enabled. `RAVI_AFSUN_TRACE=1` remains the separate content-free state and backpressure trace.
+
+The focused adapter tests cover mock negotiation, complete and partial capability grants, no legacy fallback in manual mode, a token-step request during status acknowledgement, status disposition and bounded tolerance updates. The local Qwen2.5-0.5B check matched all 12 IDs for seed 42 and the prompt above. A one-second manual wait used 0 process CPU ticks; `/proc` reported 100 ticks per second, so this measurement resolves only 10 ms increments. Physical device, layout, focus and typing behavior still require the joint owner check above.

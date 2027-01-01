@@ -7,6 +7,7 @@
 #include <optional>
 #include <functional>
 #include <vector>
+#include <cstdint>
 
 class common_json;
 
@@ -29,6 +30,7 @@ struct afsun_error : std::runtime_error {
 // All access is serialized by the producer / synchronous CPU callback.
 struct afsun_trace {
     bool enabled = false;
+    bool token_ids_enabled = false;
     bool prefill_done = false;
     bool generation_done = false;
     bool decode_in_flight = false;
@@ -58,6 +60,14 @@ struct afsun_trace {
 
 class afsun_output {
 public:
+    struct manual_status {
+        const char * phase = "idle";
+        uint64_t committed = 0;
+        uint64_t ready_id = 0;
+        uint64_t last_id = 0;
+        const char * result = nullptr;
+        bool tolerance_enabled = false;
+    };
     explicit afsun_output(const std::atomic<bool> & interrupted, afsun_trace * trace = nullptr);
     ~afsun_output();
     afsun_output(const afsun_output &) = delete;
@@ -65,8 +75,13 @@ public:
 
     void authorize(const std::string & device, const std::string & layout);
     void require_producer_controls(bool required) noexcept { producer_controls_required = required; }
+    void require_manual_step(bool required) noexcept { manual_step_required = required; }
     bool producer_status_supported() const noexcept { return producer_status_negotiated; }
     void report_producer_status(double tolerance, std::optional<double> uncertainty, const char * state);
+    void report_manual_status(double tolerance, std::optional<double> uncertainty, const char * state,
+                              const manual_status & manual);
+    uint64_t take_token_step() noexcept;
+    bool take_pause_edge() noexcept { const bool edge = pause_edge; pause_edge = false; return edge; }
     void focus();
     // CPU callback: service control without blocking or aborting on pause.
     // Called synchronously by CPU worker 0; never concurrently with the producer.
@@ -75,8 +90,9 @@ public:
     // Safe producer boundary: retain generation state and wait while paused.
     void check(const std::function<void(bool)> & state_changed = {});
     void wait_for_event();
+    void service_pending() { service(); }
     bool operator_paused() const noexcept { return paused; }
-    std::vector<int> take_tolerance_directions();
+    bool take_tolerance_update(double & tolerance, bool & blocking_edge) noexcept;
     void write(const std::string & text);
     void finish();
 
@@ -93,13 +109,22 @@ private:
     bool producer_controls_required = false;
     bool producer_controls_negotiated = false;
     bool producer_status_negotiated = false;
+    bool manual_step_required = false;
+    bool manual_step_negotiated = false;
     std::vector<std::string> negotiated_features;
     bool producer_status_reported = false;
     bool producer_status_pending = false;
     double reported_tolerance = 0.0;
     std::optional<double> reported_uncertainty;
     std::string reported_state;
-    std::vector<int> tolerance_directions;
+    manual_status reported_manual;
+    uint64_t staged_token_step = 0;
+    uint64_t advertised_ready_id = 0;
+    bool pause_edge = false;
+    double control_tolerance = 0.0;
+    std::optional<double> control_uncertainty;
+    bool tolerance_changed = false;
+    bool tolerance_blocking_edge = false;
     bool paused = false;
     bool probing = false;
     clock::time_point next_probe{};

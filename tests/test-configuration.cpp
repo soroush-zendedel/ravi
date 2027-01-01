@@ -166,22 +166,25 @@ int main() {
     assert(!legacy_params.output_afsun); // selected profile is never implicitly applied to legacy CLI calls
     assert(!legacy_params.manual_generation);
     common_params profile_seed;
-    assert(parse_args({"ravi", "--offline", "--profile", "human"}, profile_seed));
-    assert(profile_seed.sampling.seed == 18);
+    const bool human_profile_seed_ok = parse_args({"ravi", "--offline", "--profile", "human"}, profile_seed);
+    assert(human_profile_seed_ok == !common_compute_backend_uses_openmp());
+    if (human_profile_seed_ok) assert(profile_seed.sampling.seed == 18);
     common_params saved_seed;
-    human_settings["--seed"] = "37";
-    assert(ravi_configuration_set_profile(loaded, "saved-seed", human_settings, false, error));
+    auto saved_seed_settings = std::map<std::string, std::string>{{"--compute-policy", "performance"}, {"--seed", "37"}};
+    assert(ravi_configuration_set_profile(loaded, "saved-seed", saved_seed_settings, false, error));
     ravi_configuration_save(loaded, config_path);
     auto reloaded = ravi_configuration_load(config_path);
     common_params saved_seed_params;
     assert(ravi_configuration_apply_profile(reloaded, "saved-seed", saved_seed_params, LLAMA_EXAMPLE_CLI, error));
     assert(saved_seed_params.sampling.seed == 37);
     common_params seed_override;
-    assert(parse_args({"ravi", "--offline", "--profile", "human", "--seed", "91"}, seed_override));
-    assert(seed_override.sampling.seed == 91);
+    const bool seed_override_ok = parse_args({"ravi", "--offline", "--profile", "human", "--seed", "91"}, seed_override);
+    assert(seed_override_ok == !common_compute_backend_uses_openmp());
+    if (seed_override_ok) assert(seed_override.sampling.seed == 91);
     common_params random_override;
-    assert(parse_args({"ravi", "--offline", "--profile", "human", "--seed", "random"}, random_override));
-    assert(random_override.sampling.seed == LLAMA_DEFAULT_SEED);
+    const bool random_override_ok = parse_args({"ravi", "--offline", "--profile", "human", "--seed", "random"}, random_override);
+    assert(random_override_ok == !common_compute_backend_uses_openmp());
+    if (random_override_ok) assert(random_override.sampling.seed == LLAMA_DEFAULT_SEED);
     common_params legacy_seed;
     assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_seed));
     assert(legacy_seed.sampling.seed == LLAMA_DEFAULT_SEED);
@@ -198,13 +201,18 @@ int main() {
     assert(!automatic.manual_generation);
     for (const auto & option : std::vector<std::vector<std::string>>{
              {"--compute-policy", "performance"}, {"--generation-mode", "fast"}, {"--poll", "1"},
-             {"--poll-batch", "1"}, {"--output", "afsun"}, {"--context-shift"}, {"--server-base", "http://localhost"},
+             {"--poll-batch", "1"}, {"--context-shift"}, {"--server-base", "http://localhost"},
              {"--backend-sampling"}, {"--spec-type", "ngram-simple"}, {"--mmproj", "projector.gguf"}}) {
         common_params invalid;
         std::vector<std::string> args{"ravi", "--offline", "--profile", "step"};
         args.insert(args.end(), option.begin(), option.end());
         assert(!parse_args(args, invalid));
     }
+    common_params manual_afsun;
+    const bool manual_afsun_ok = parse_args({"ravi", "--offline", "-m", "model.gguf", "--output", "afsun",
+        "--generation-mode", "manual", "--compute-policy", "human", "--poll", "0", "--poll-batch", "0"}, manual_afsun);
+    assert(manual_afsun_ok == !common_compute_backend_uses_openmp());
+    if (manual_afsun_ok) assert(manual_afsun.manual_generation && manual_afsun.output_afsun);
     assert(legacy_params.sampling.hesitation == "off");
     assert(std::abs(legacy_params.sampling.hesitation_tolerance - 0.66f) < 1e-6f);
 

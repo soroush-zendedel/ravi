@@ -1376,9 +1376,6 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             return false;
         }
         if (params.manual_generation) {
-            if (params.output_afsun) {
-                throw std::invalid_argument("manual generation requires terminal output, Afsun stepping is not supported");
-            }
             if (!params.server_base.empty() || !params.image.empty() || !params.mmproj.path.empty() ||
                     params.embedding || params.n_parallel != 1 || params.ctx_shift) {
                 throw std::invalid_argument("manual generation requires managed local text chat with one slot and no context shifting");
