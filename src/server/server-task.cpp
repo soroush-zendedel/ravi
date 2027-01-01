@@ -250,6 +250,7 @@ static inline std::string stop_type_to_str(stop_type type) {
         case STOP_TYPE_EOS:   return "eos";
         case STOP_TYPE_WORD:  return "word";
         case STOP_TYPE_LIMIT: return "limit";
+        case STOP_TYPE_TOKEN_UNCERTAINTY: return "token_uncertainty_limit";
         default:              return "none";
     }
 }
@@ -353,6 +354,10 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             stats.to_json()},
     };
+    if (hesitation_mode != "off") {
+        res["ravi_hesitation"] = json{{"mode", hesitation_mode}, {"tolerance", hesitation_tolerance},
+            {"has_maximum", has_hesitation_max}, {"maximum", hesitation_max}, {"scored_tokens", hesitation_scored}};
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
@@ -377,7 +382,9 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
         };
     }
     json finish_reason = "length";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (stop == STOP_TYPE_TOKEN_UNCERTAINTY) {
+        finish_reason = "token_uncertainty_limit";
+    } else if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = "stop";
     }
     json res = json {
@@ -396,6 +403,10 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
         {"usage",              usage_json_oaicompat()},
         {"id", oaicompat_cmpl_id}
     };
+    if (hesitation_mode != "off") {
+        res["ravi_hesitation"] = json{{"mode", hesitation_mode}, {"tolerance", hesitation_tolerance},
+            {"has_maximum", has_hesitation_max}, {"maximum", hesitation_max}, {"scored_tokens", hesitation_scored}};
+    }
 
     // extra fields for debugging purposes
     if (verbose) {
@@ -417,7 +428,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         msg.role = "assistant";
         msg.content = content.text;
     }
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (stop == STOP_TYPE_TOKEN_UNCERTAINTY) {
+        finish_reason = "token_uncertainty_limit";
+    } else if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -459,7 +472,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
 json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     std::time_t t = std::time(0);
     std::string finish_reason = "length";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (stop == STOP_TYPE_TOKEN_UNCERTAINTY) {
+        finish_reason = "token_uncertainty_limit";
+    } else if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -481,7 +496,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
         });
     }
 
-    deltas.push_back({
+    json final_chunk = {
         {"choices", json::array({
             json {
                 {"finish_reason", finish_reason},
@@ -494,7 +509,12 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
         {"model",              oaicompat_model},
         {"system_fingerprint", std::string(llama_build_info())},
         {"object",             "chat.completion.chunk"},
-    });
+    };
+    if (hesitation_mode != "off") {
+        final_chunk["ravi_hesitation"] = json{{"mode", hesitation_mode}, {"tolerance", hesitation_tolerance},
+            {"has_maximum", has_hesitation_max}, {"maximum", hesitation_max}, {"scored_tokens", hesitation_scored}};
+    }
+    deltas.push_back(std::move(final_chunk));
 
     if (include_usage) {
         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
@@ -738,7 +758,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_asr() {
 
 json server_task_result_cmpl_final::to_json_anthropic() {
     std::string stop_reason = "max_tokens";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (stop == STOP_TYPE_TOKEN_UNCERTAINTY) {
+        stop_reason = "token_uncertainty_limit";
+    } else if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
     }
 

@@ -141,11 +141,31 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     }
     trace.record("generation_begin");
     bool ended_by_eos = false;
+    bool stopped_for_uncertainty = false;
     for (size_t i = 0; i < limit; ++i) {
         output.check();
         trace.record("sample_begin");
         llama_token token = common_sampler_sample(sampler, ctx, -1);
         ++trace.samples;
+        if (params.sampling.hesitation == "stop" && common_sampler_hesitation_invalid(sampler)) {
+            throw afsun_error("hesitation uncertainty is unavailable for non-finite or transformed logits; disable backend sampling");
+        }
+        if (common_sampler_hesitation_stopped(sampler)) {
+            stopped_for_uncertainty = true;
+            if (result) {
+                result->reason = ravi_session_end_reason::token_uncertainty_limit;
+                result->generated_tokens = trace.generated_tokens;
+                result->has_generated_tokens = true;
+                result->hesitation_mode = params.sampling.hesitation;
+                result->hesitation_tolerance = params.sampling.hesitation_tolerance;
+                result->has_hesitation_max = true;
+                result->hesitation_max = common_sampler_hesitation_max(sampler);
+                result->hesitation_scored = common_sampler_hesitation_scored(sampler);
+            }
+            trace.generation_done = true;
+            trace.record("generation_end");
+            break;
+        }
         if (!llama_vocab_is_eog(vocab, token)) {
             ++trace.generated_tokens;
         }
@@ -188,7 +208,14 @@ static void generate(common_params & params, llama_context * ctx, common_chat_se
     }
     if (result) {
         const size_t context_remaining = llama_n_ctx(ctx) > prompt.size() ? llama_n_ctx(ctx) - prompt.size() : 0;
-        result->reason = ravi_session_generation_end_reason(ended_by_eos, params.n_predict, context_remaining);
+        if (!stopped_for_uncertainty) result->reason = ravi_session_generation_end_reason(ended_by_eos, params.n_predict, context_remaining);
+        result->hesitation_mode = params.sampling.hesitation;
+        result->hesitation_tolerance = params.sampling.hesitation_tolerance;
+        if (params.sampling.hesitation != "off") {
+            result->has_hesitation_max = common_sampler_hesitation_scored(sampler) > 0;
+            result->hesitation_max = common_sampler_hesitation_max(sampler);
+            result->hesitation_scored = common_sampler_hesitation_scored(sampler);
+        }
     }
     trace.record("generation_loop_end");
     if (!pending.empty()) {
@@ -251,6 +278,9 @@ int afsun_run(common_params & params, ravi_session_result * result) {
         }
         chat.apply_sampling(params.sampling);
         common_sampler_ptr sampler(common_sampler_init(model, params.sampling));
+        if (params.sampling.hesitation != "off") {
+            common_sampler_set_hesitation(sampler.get(), params.sampling.hesitation == "stop", params.sampling.hesitation_tolerance);
+        }
         llama_tokens prompt;
         for (const auto & part : chat.prompt().parts) {
             auto tokens = common_tokenize(vocab, part.text, prompt.empty(), !part.is_input());

@@ -369,6 +369,14 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
         if (chunk.is_discarded()) {
             return;
         }
+        if (session_result && chunk.contains("ravi_hesitation") && chunk.at("ravi_hesitation").is_object()) {
+            const auto & h = chunk.at("ravi_hesitation");
+            if (h.contains("mode") && h.at("mode").is_string()) session_result->hesitation_mode = h.at("mode").get<std::string>();
+            if (h.contains("tolerance") && h.at("tolerance").is_number()) session_result->hesitation_tolerance = h.at("tolerance").get<double>();
+            if (h.contains("has_maximum") && h.at("has_maximum").is_boolean()) session_result->has_hesitation_max = h.at("has_maximum").get<bool>();
+            if (h.contains("maximum") && h.at("maximum").is_number()) session_result->hesitation_max = h.at("maximum").get<double>();
+            if (h.contains("scored_tokens") && h.at("scored_tokens").is_number_integer()) session_result->hesitation_scored = h.at("scored_tokens").get<size_t>();
+        }
         if (chunk.contains("error")) {
             stream_error = true;
             ui::show_error(format_error_message(chunk));
@@ -436,6 +444,12 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             } else if (params.n_predict < 0 || content_out.has_completion_tokens) {
                 session_result->reason = ravi_session_end_reason::context_limit;
             }
+        } else if (content_out.finish_reason == "token_uncertainty_limit") {
+            session_result->reason = ravi_session_end_reason::token_uncertainty_limit;
+            session_result->has_generated_tokens = content_out.has_completion_tokens;
+            session_result->generated_tokens = content_out.completion_tokens;
+            session_result->hesitation_mode = params.sampling.hesitation;
+            session_result->hesitation_tolerance = params.sampling.hesitation_tolerance;
         } else if (err.rfind("failed to connect to ", 0) == 0) {
             session_result->reason = ravi_session_end_reason::connection_failure;
         } else if (err.find("timed out") != std::string::npos || err.find("timeout") != std::string::npos) {

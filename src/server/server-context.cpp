@@ -2049,6 +2049,10 @@ private:
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (task.params.sampling.hesitation != "off") {
+                    common_sampler_set_hesitation(slot.smpl.get(), task.params.sampling.hesitation == "stop",
+                                                  task.params.sampling.hesitation_tolerance);
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2426,6 +2430,13 @@ private:
         res->has_new_line          = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
+        res->hesitation_mode       = slot.task->params.sampling.hesitation;
+        res->hesitation_tolerance  = slot.task->params.sampling.hesitation_tolerance;
+        if (res->hesitation_mode != "off" && slot.smpl) {
+            res->has_hesitation_max = common_sampler_hesitation_scored(slot.smpl.get()) > 0;
+            res->hesitation_max = common_sampler_hesitation_max(slot.smpl.get());
+            res->hesitation_scored = common_sampler_hesitation_scored(slot.smpl.get());
+        }
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
 
         res->verbose           = slot.task->params.verbose;
@@ -4858,6 +4869,20 @@ private:
             {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            }
+
+            if (slot.task->params.sampling.hesitation == "stop" && common_sampler_hesitation_invalid(slot.smpl.get())) {
+                send_error(slot, "hesitation uncertainty requires finite raw logits; disable backend sampling", ERROR_TYPE_INVALID_REQUEST);
+                slot.release();
+                return;
+            }
+            if (common_sampler_hesitation_stopped(slot.smpl.get())) {
+                slot.stop = STOP_TYPE_TOKEN_UNCERTAINTY;
+                slot.has_next_token = false;
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+                return;
             }
 
             slot.i_batch = -1;

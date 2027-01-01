@@ -248,6 +248,9 @@ inline bool common_grammar_needs_prefill(const common_grammar & g) {
 
 // sampling parameters
 struct common_params_sampling {
+    // Optional raw-logit token hesitation control.
+    std::string hesitation = "off";
+    float hesitation_tolerance = 0.5f;
     uint32_t seed = LLAMA_DEFAULT_SEED; // the seed used to initialize llama_sampler
 
     int32_t n_prev             = 64;     // number of previous tokens to remember

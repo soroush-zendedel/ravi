@@ -48,17 +48,20 @@ static void settings_and_results() {
         ravi_configuration_save(config, ravi_configuration_path());
         std::string error;
         auto values = ravi_tui_inference_settings(config, "focused", error);
-        require(error.empty() && values.size() == 8);
+        require(error.empty() && values.size() == 10);
         require(values[0].find("Context size: ") == 0 && values[0].find(" (default)") != std::string::npos);
         require(values[1].find("Generation token limit: ") == 0 && values[1].find(" (default)") != std::string::npos);
         require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
 
-        config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"}};
+        config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"},
+            {"--hesitation", "observe"}, {"--hesitation-tolerance", "0.35"}};
         ravi_configuration_save(config, ravi_configuration_path());
         values = ravi_tui_inference_settings(config, "focused", error);
         require(error.empty() && values[0].find("Context size: 4096 (profile)") == 0);
         require(values[1].find("Generation token limit: 256 (profile)") == 0);
         require(values[4].find("Temperature: 0.7 (profile)") == 0);
+        require(values[8].find("Hesitation mode: observe (profile)") == 0);
+        require(values[9].find("Hesitation tolerance: 0.35 (profile)") == 0);
 
         require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);
         values = ravi_tui_inference_settings(config, "focused", error);
@@ -99,6 +102,18 @@ static void settings_and_results() {
     require(ravi_session_result_display(input, 130).find("User cancellation") != std::string::npos);
     input.reason = ravi_session_end_reason::unavailable;
     require(ravi_session_result_display(input, 1).find("end reason unavailable") != std::string::npos);
+    input.reason = ravi_session_end_reason::token_uncertainty_limit;
+    input.hesitation_mode = "stop";
+    input.hesitation_tolerance = 0.25;
+    input.has_hesitation_max = true;
+    input.hesitation_max = 0.5;
+    input.hesitation_scored = 4;
+    ravi_session_result uncertainty_roundtrip;
+    require(ravi_session_result_from_json(ravi_session_result_to_json(input), uncertainty_roundtrip));
+    const auto uncertainty_text = ravi_session_result_display(uncertainty_roundtrip, 0);
+    require(uncertainty_roundtrip.reason == ravi_session_end_reason::token_uncertainty_limit);
+    require(uncertainty_text.find("Token uncertainty exceeded") != std::string::npos);
+    require(uncertainty_text.find("Maximum uncertainty") != std::string::npos);
     require(ravi_session_generation_end_reason(true, 256, 1024) == ravi_session_end_reason::generation_end);
     require(ravi_session_generation_end_reason(false, 256, 1024) == ravi_session_end_reason::generation_token_limit);
     require(ravi_session_generation_end_reason(false, 1024, 256) == ravi_session_end_reason::context_limit);

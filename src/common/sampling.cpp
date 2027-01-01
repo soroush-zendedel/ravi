@@ -125,6 +125,15 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    bool hesitation_enabled = false;
+    bool hesitation_stop = false;
+    bool hesitation_stopped = false;
+    bool hesitation_invalid = false;
+    float hesitation_tolerance = 0.5f;
+    float hesitation_last = 0.0f;
+    float hesitation_max = 0.0f;
+    size_t hesitation_scored = 0;
+
     void reset() {
         prev.clear();
 
@@ -132,6 +141,8 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        hesitation_stopped = false;
+        hesitation_invalid = false;
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -142,12 +153,14 @@ struct common_sampler {
         const int n_vocab = llama_vocab_n_tokens(vocab);
 
         if (sampled_probs) {
+            if (hesitation_enabled) hesitation_invalid = true;
             const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
             cur.resize(sampled_probs_count);
             for (uint32_t i = 0; i < sampled_probs_count; ++i) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], sampled_probs[i]};
             }
         } else if (sampled_logits) {
+            if (hesitation_enabled) hesitation_invalid = true;
             const uint32_t sampled_logits_count = llama_get_sampled_logits_count_ith(ctx, idx);
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
@@ -157,8 +170,33 @@ struct common_sampler {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
+            float logit_max = -INFINITY;
+            double exp_sum = 0.0;
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                const float value = logits[token_id];
+                cur[token_id] = llama_token_data{token_id, value, 0.0f};
+                if (hesitation_enabled) {
+                    if (!std::isfinite(value)) {
+                        hesitation_invalid = true;
+                    } else if (value > logit_max) {
+                        exp_sum = exp_sum * std::exp(static_cast<double>(logit_max) - value) + 1.0;
+                        logit_max = value;
+                    } else {
+                        exp_sum += std::exp(static_cast<double>(value) - logit_max);
+                    }
+                }
+            }
+            if (hesitation_enabled && !hesitation_invalid && exp_sum > 0.0 && std::isfinite(exp_sum)) {
+                const double max_probability = 1.0 / exp_sum;
+                hesitation_last = static_cast<float>(1.0 - max_probability);
+                if (!std::isfinite(hesitation_last) || hesitation_last < 0.0f || hesitation_last > 1.0f) {
+                    hesitation_invalid = true;
+                } else {
+                    hesitation_max = std::max(hesitation_max, hesitation_last);
+                    ++hesitation_scored;
+                }
+            } else if (hesitation_enabled) {
+                hesitation_invalid = true;
             }
         }
 
@@ -626,6 +664,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     gsmpl->set_logits(ctx, idx);
 
+    if (gsmpl->hesitation_enabled && gsmpl->hesitation_stop &&
+            (gsmpl->hesitation_invalid || common_hesitation_exceeds_tolerance(gsmpl->hesitation_last, gsmpl->hesitation_tolerance))) {
+        gsmpl->hesitation_stopped = !gsmpl->hesitation_invalid;
+        return LLAMA_TOKEN_NULL;
+    }
+
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
@@ -693,6 +737,28 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     id = cur_p.data[cur_p.selected].id;
 
     return id;
+}
+
+void common_sampler_set_hesitation(struct common_sampler * gsmpl, bool stop, float tolerance) {
+    gsmpl->hesitation_enabled = true;
+    gsmpl->hesitation_stop = stop;
+    gsmpl->hesitation_tolerance = tolerance;
+}
+
+bool common_sampler_hesitation_stopped(const struct common_sampler * gsmpl) {
+    return gsmpl->hesitation_stopped;
+}
+
+bool common_sampler_hesitation_invalid(const struct common_sampler * gsmpl) {
+    return gsmpl->hesitation_invalid;
+}
+
+float common_sampler_hesitation_max(const struct common_sampler * gsmpl) {
+    return gsmpl->hesitation_max;
+}
+
+size_t common_sampler_hesitation_scored(const struct common_sampler * gsmpl) {
+    return gsmpl->hesitation_scored;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {

@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "../src/common/sampling.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -336,6 +338,9 @@ static void test_perf() {
 }
 
 int main(void) {
+    GGML_ASSERT(!common_hesitation_exceeds_tolerance(0.5f, 0.5f));
+    GGML_ASSERT(common_hesitation_exceeds_tolerance(std::nextafter(0.5f, 1.0f), 0.5f));
+    GGML_ASSERT(!common_hesitation_exceeds_tolerance(std::numeric_limits<float>::quiet_NaN(), 0.5f));
     ggml_time_init();
 
     test_dist_singleton_rng();

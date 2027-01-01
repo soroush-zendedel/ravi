@@ -2,6 +2,7 @@
 #include "configuration.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -93,6 +94,8 @@ int main() {
         {"--output", "afsun"},
         {"--threads", "2"},
         {"--compute-policy", "performance"},
+        {"--hesitation", "observe"},
+        {"--hesitation-tolerance", "0.35"},
         {"--afsun-device", "mock-device"},
         {"--afsun-layout", "us"},
     };
@@ -127,6 +130,7 @@ int main() {
     assert(ravi_configuration_apply_profile(loaded, "writing", applied, LLAMA_EXAMPLE_CLI, error));
     assert(applied.model.path == (model_dir / "main.gguf").string());
     assert(applied.output_afsun && applied.afsun_device == "mock-device" && applied.afsun_layout == "us");
+    assert(applied.sampling.hesitation == "observe" && std::abs(applied.sampling.hesitation_tolerance - 0.35f) < 1e-6f);
     assert(applied.compute.decode.n_threads == 2);
 
     auto invalid_settings = loaded;
@@ -150,13 +154,21 @@ int main() {
 
     common_params explicit_params;
     assert(parse_args({"ravi", "--offline", "--profile", "writing", "--threads", "4",
-                       "--output", "transcript.txt"}, explicit_params));
+                       "--output", "transcript.txt", "--hesitation", "stop", "--hesitation-tolerance", "0.65"}, explicit_params));
     assert(explicit_params.compute.decode.n_threads == 4);
     assert(!explicit_params.output_afsun && explicit_params.out_file == "transcript.txt");
+    assert(explicit_params.sampling.hesitation == "stop" && std::abs(explicit_params.sampling.hesitation_tolerance - 0.65f) < 1e-6f);
 
     common_params legacy_params;
     assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_params));
     assert(!legacy_params.output_afsun); // selected profile is never implicitly applied to legacy CLI calls
+
+    common_params hesitation_params;
+    assert(parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "observe", "--hesitation-tolerance", "0.35"}, hesitation_params));
+    assert(hesitation_params.sampling.hesitation == "observe");
+    assert(std::abs(hesitation_params.sampling.hesitation_tolerance - 0.35f) < 1e-6f);
+    common_params invalid_hesitation_params;
+    assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "stop", "--hesitation-tolerance", "1.01"}, invalid_hesitation_params));
 
     common_params human_params;
     const bool human_parse_ok = parse_args({"ravi", "--offline", "--profile", "human"}, human_params);

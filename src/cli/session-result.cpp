@@ -25,6 +25,7 @@ static const char * reason_code(ravi_session_end_reason reason) {
         case ravi_session_end_reason::unsupported_character: return "unsupported_character";
         case ravi_session_end_reason::connection_failure: return "connection_failure";
         case ravi_session_end_reason::timeout: return "timeout";
+        case ravi_session_end_reason::token_uncertainty_limit: return "token_uncertainty_limit";
         case ravi_session_end_reason::unavailable: return "unavailable";
     }
     return "unavailable";
@@ -41,6 +42,7 @@ static ravi_session_end_reason reason_from_code(const std::string & code) {
     if (code == "unsupported_character") return ravi_session_end_reason::unsupported_character;
     if (code == "connection_failure") return ravi_session_end_reason::connection_failure;
     if (code == "timeout") return ravi_session_end_reason::timeout;
+    if (code == "token_uncertainty_limit") return ravi_session_end_reason::token_uncertainty_limit;
     return ravi_session_end_reason::unavailable;
 }
 
@@ -51,6 +53,11 @@ std::string ravi_session_result_to_json(const ravi_session_result & result) {
         {"generated_tokens", result.generated_tokens},
         {"has_effective_limit", result.has_effective_limit},
         {"effective_limit", result.effective_limit},
+        {"hesitation_mode", result.hesitation_mode},
+        {"hesitation_tolerance", result.hesitation_tolerance},
+        {"has_hesitation_max", result.has_hesitation_max},
+        {"hesitation_max", result.hesitation_max},
+        {"hesitation_scored", result.hesitation_scored},
     }).dump();
 }
 
@@ -71,6 +78,15 @@ bool ravi_session_result_from_json(const std::string & value, ravi_session_resul
     result.generated_tokens = static_cast<size_t>(generated_tokens);
     result.has_effective_limit = parsed.at("has_effective_limit").get<bool>();
     result.effective_limit = static_cast<size_t>(effective_limit);
+    if (parsed.contains("hesitation_mode") && parsed.at("hesitation_mode").is_string()) result.hesitation_mode = parsed.at("hesitation_mode").get<std::string>();
+    if (parsed.contains("hesitation_tolerance") && parsed.at("hesitation_tolerance").is_number()) result.hesitation_tolerance = parsed.at("hesitation_tolerance").get<double>();
+    if (parsed.contains("has_hesitation_max") && parsed.at("has_hesitation_max").is_boolean()) result.has_hesitation_max = parsed.at("has_hesitation_max").get<bool>();
+    if (parsed.contains("hesitation_max") && parsed.at("hesitation_max").is_number()) result.hesitation_max = parsed.at("hesitation_max").get<double>();
+    if (parsed.contains("hesitation_scored") && parsed.at("hesitation_scored").is_number_integer()) {
+        const auto scored = parsed.at("hesitation_scored").get<int64_t>();
+        if (scored < 0) return false;
+        result.hesitation_scored = static_cast<size_t>(scored);
+    }
     return true;
 }
 
@@ -111,6 +127,9 @@ std::string ravi_session_result_display(const ravi_session_result & result, int 
         case ravi_session_end_reason::timeout:
             output += "Inference or Afsun endpoint timed out";
             break;
+        case ravi_session_end_reason::token_uncertainty_limit:
+            output += "Token uncertainty exceeded the configured tolerance";
+            break;
         case ravi_session_end_reason::unavailable:
             output += process_status == 0 ? "Generation end reason unavailable" :
                 "Inference process exited with status " + std::to_string(process_status) + "; end reason unavailable";
@@ -122,6 +141,11 @@ std::string ravi_session_result_display(const ravi_session_result & result, int 
     }
     if (result.has_effective_limit) {
         output += "Effective generation limit: " + std::to_string(result.effective_limit) + '\n';
+    }
+    if (result.hesitation_mode != "off") {
+        output += "Hesitation: " + result.hesitation_mode + " (tolerance " + std::to_string(result.hesitation_tolerance) + ")\n";
+        output += "Scored tokens: " + std::to_string(result.hesitation_scored) + '\n';
+        if (result.has_hesitation_max) output += "Maximum uncertainty: " + std::to_string(result.hesitation_max) + '\n';
     }
     if (result.reason == ravi_session_end_reason::unsupported_character) {
         output += "Check Afsun's authorized layout and Allow newline setting. Ravi does not enable either permission.\n";
