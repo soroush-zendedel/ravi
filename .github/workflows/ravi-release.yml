@@ -9,7 +9,7 @@ on:
       version:
         description: Ravi package version (without the leading v)
         required: true
-        default: 0.3.0-alpha.1
+        default: 0.4.0-alpha.1
         type: string
 
 permissions:
@@ -97,9 +97,15 @@ jobs:
           grep -Fq "/share/doc/ravi/docs/releases/v${VERSION}.md" archive.list
           grep -Fq "/share/doc/ravi/docs/stage25/configuration-manager.md" archive.list
           grep -Fq "/share/doc/ravi/docs/stage25c/unified-cpu-runtime.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/stage26d/hesitation.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/stage26e/hesitation-pause.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/stage26f/afsun-hesitation.md" archive.list
           grep -Fq "/share/doc/ravi/docs/releases/v${VERSION}.md" deb.list
           grep -Fq "/share/doc/ravi/docs/stage25/configuration-manager.md" deb.list
           grep -Fq "/share/doc/ravi/docs/stage25c/unified-cpu-runtime.md" deb.list
+          grep -Fq "/share/doc/ravi/docs/stage26d/hesitation.md" deb.list
+          grep -Fq "/share/doc/ravi/docs/stage26e/hesitation-pause.md" deb.list
+          grep -Fq "/share/doc/ravi/docs/stage26f/afsun-hesitation.md" deb.list
           ! grep -Eiq '(\.gguf$|test-fixtures|python|cuda|vulkan|rocm|metal|opencl|build/(local|release))' archive.list deb.list
 
       - name: Validate archive runtime and CPU modules
@@ -168,7 +174,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v0.2.0-beta.3 \
+          gh release view v0.3.0-beta.1 \
             --repo soroush-zendedel/afsun \
             --json isDraft \
             --jq 'select(.isDraft == false)' >/dev/null

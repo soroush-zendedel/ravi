@@ -44,7 +44,7 @@ The Standard group uses generated and local test data. It does not fetch models 
 
 ```sh
 build/release/bin/ravi -m model.gguf --offline
-build/release/bin/ravi -m model.gguf --output afsun
+build/release/bin/ravi -m model.gguf --output afsun --hesitation pause --compute-policy human --poll 0 --poll-batch 0
 build/release/bin/llama-server -m model.gguf --host 127.0.0.1 --port 8080
 ```
 
@@ -87,7 +87,7 @@ The Linux x86_64 alpha release builds the CLI and server once, then creates a re
 ```sh
 cmake --fresh --preset ravi-release
 cmake --build --preset ravi-release --parallel --target ravi llama-server
-scripts/package-ravi-runtime.sh build/release dist 0.3.0-alpha.1
+scripts/package-ravi-runtime.sh build/release dist 0.4.0-alpha.1
 cd dist && sha256sum --check SHA256SUMS
 ```
 

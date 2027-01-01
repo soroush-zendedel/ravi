@@ -36,7 +36,9 @@ both cleared, the existing sampler chain is applied once to the retained
 distribution. No model call or prefill is repeated. Context, KV cache, token
 order, and sampler state stay in place during the wait.
 
-The active tolerance is runtime session state, separate from the saved
+The initial tolerance is experimentally defaulted to `0.66`; each live
+adjustment changes it by `0.05`, clamped to 0..1. The active tolerance is
+runtime session state, separate from the saved
 profile's initial tolerance. Increasing or decreasing it does not persist a
 profile edit. The active value is carried across turns in the same terminal
 session.

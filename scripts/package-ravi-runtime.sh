@@ -94,6 +94,7 @@ if [[ -f "$release_notes" ]]; then
     cp "$release_notes" "$payload/share/doc/ravi/docs/releases/"
 fi
 cp -a "$repo_dir/docs/stage24b" "$repo_dir/docs/stage24c" "$repo_dir/docs/stage25" "$repo_dir/docs/stage25c" \
+    "$repo_dir/docs/stage26d" "$repo_dir/docs/stage26e" "$repo_dir/docs/stage26f" \
     "$payload/share/doc/ravi/docs/"
 cp "$repo_dir/src/server/README.md" "$payload/share/doc/ravi/docs/server.md"
 cp -a "$repo_dir/resources/grammars" "$repo_dir/resources/templates" "$payload/share/ravi/resources/"

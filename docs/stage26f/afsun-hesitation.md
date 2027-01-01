@@ -65,6 +65,11 @@ at its next boundary. Ravi does not assign a generation identifier.
 
 ## Physical owner validation
 
+The owner validated remote tolerance adjustment during an authorized Afsun
+session and confirmed desktop notifications after producer-status feedback
+was acknowledged. This validates the reported interaction path only; it is
+not a timing, delivery-latency, or reliability measurement.
+
 Set `MODEL` to the existing local GGUF used for Stage 26E. Start the local
 Afsun daemon with producer controls and status support enabled. Approve the
 displayed Ravi session and focus an empty editor within the displayed

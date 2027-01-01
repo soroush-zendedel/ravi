@@ -4,9 +4,9 @@ include(CheckIncludeFileCXX)
 
 ### llama.cpp version
 set(LLAMA_VERSION_MAJOR 0)
-set(LLAMA_VERSION_MINOR 3)
+set(LLAMA_VERSION_MINOR 4)
 set(LLAMA_VERSION_PATCH 0)
-set(LLAMA_VERSION_SUFFIX "" CACHE STRING "Ravi release version suffix")
+set(LLAMA_VERSION_SUFFIX "-alpha.1" CACHE STRING "Ravi release version suffix")
 set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
 
 # whether this is a development/nightly build

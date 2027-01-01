@@ -35,10 +35,12 @@ ravi --model model.gguf --hesitation stop --hesitation-tolerance 0.35
 ravi --profile writing --hesitation stop --hesitation-tolerance 0.35
 ```
 
-Modes are `off` (default), `observe`, and `stop`. Tolerance must be finite and
-between 0 and 1. Higher tolerance permits more uncertainty. TUI users can edit
-both fields under **Inference settings**; profile values use the same CLI
-validation and resolver.
+Modes are `off` (default), `observe`, `stop`, and `pause`. The experimental
+default tolerance is `0.66`; it applies when a tolerance is not set explicitly.
+Tolerance must be finite and between 0 and 1. Higher tolerance permits more
+uncertainty. Live session adjustments use a `0.05` step and do not modify a
+saved profile. TUI users can edit both fields under **Inference settings**;
+profile values use the same CLI validation and resolver.
 
 Stop checks each next-token distribution before sampling. When the score is
 strictly greater than tolerance, the generation ends with structured reason
@@ -86,6 +88,21 @@ extra arithmetic estimate above is not a measured runtime cost.
 - A stop can leave an incomplete phrase because already delivered output
   cannot be retracted.
 - Thresholds are user choices, not calibrated factual-risk guarantees.
+
+## Stage 26A–26C scientific conclusions
+
+The exploratory stages found no dependable mapping from this token-level
+score to whether an answer is true. In the recorded probes, uncertainty could
+rise only after an incorrect claim had already begun, while confident factual
+errors were not flagged. Conversely, high uncertainty can occur during
+otherwise correct wording, punctuation, or tokenization. These are negative
+findings for using the score as a factuality, knowledge, or evidence
+uncertainty measure. The probes do not establish prevalence or a general
+calibration curve. Token uncertainty concerns only concentration of the raw
+next-token distribution; factual correctness concerns truth, knowledge
+uncertainty concerns what the model knows, and evidence uncertainty concerns
+the support available for a claim. The available measurements do not infer
+those other quantities.
 
 ## Owner physical validation
 
