@@ -52,6 +52,8 @@ static void settings_and_results() {
         require(values[0].find("Context size: ") == 0 && values[0].find(" (default)") != std::string::npos);
         require(values[1].find("Generation token limit: ") == 0 && values[1].find(" (default)") != std::string::npos);
         require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
+        require(values[8] == "Hesitation mode: off (default)");
+        require(values[9] == "Hesitation tolerance: 0.66 (default)");
 
         config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"},
             {"--compute-policy", "human"},

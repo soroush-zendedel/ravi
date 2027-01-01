@@ -162,6 +162,8 @@ int main() {
     common_params legacy_params;
     assert(parse_args({"ravi", "--offline", "-m", "legacy.gguf"}, legacy_params));
     assert(!legacy_params.output_afsun); // selected profile is never implicitly applied to legacy CLI calls
+    assert(legacy_params.sampling.hesitation == "off");
+    assert(std::abs(legacy_params.sampling.hesitation_tolerance - 0.66f) < 1e-6f);
 
     common_params hesitation_params;
     assert(parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "observe", "--hesitation-tolerance", "0.35"}, hesitation_params));

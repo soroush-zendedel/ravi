@@ -23,6 +23,11 @@ acceptance/completion and liveness replies. The adapter continues to service
 pause, control, revocation, and liveness events while awaiting acknowledgement.
 It sends no duplicate unchanged snapshot and does not report each token.
 
+The shared initial tolerance default is `0.66`; hesitation mode remains `off`.
+This is an experimental owner-preferred starting value, not a universally
+optimal or calibrated threshold. Explicit CLI values and saved profile values
+continue to take precedence. Live controls still adjust by `0.05` per event.
+
 Tolerance control events remain applied at producer boundaries using the
 Stage 26E adjustment rule: 0.05 per event, clamped to 0..1. The sampler's
 pending distribution and uncertainty are retained during hesitation pause.
