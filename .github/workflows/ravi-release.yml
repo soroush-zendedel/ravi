@@ -9,7 +9,7 @@ on:
       version:
         description: Ravi package version (without the leading v)
         required: true
-        default: 0.2.0-alpha.1
+        default: 0.3.0-alpha.1
         type: string
 
 permissions:
@@ -39,7 +39,8 @@ jobs:
 
       - name: Configure portable release
         run: |
-          suffix=${VERSION#0.2.0}
+          base_version=${VERSION%%-*}
+          suffix=${VERSION#"$base_version"}
           cmake --fresh --preset ravi-release -DLLAMA_VERSION_SUFFIX="$suffix"
 
       - name: Build runtime once
@@ -93,6 +94,12 @@ jobs:
           dpkg-deb -f "$deb" Depends
           tar -tzf "$archive" > archive.list
           dpkg-deb --contents "$deb" > deb.list
+          grep -Fq "/share/doc/ravi/docs/releases/v${VERSION}.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/stage25/configuration-manager.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/stage25c/unified-cpu-runtime.md" archive.list
+          grep -Fq "/share/doc/ravi/docs/releases/v${VERSION}.md" deb.list
+          grep -Fq "/share/doc/ravi/docs/stage25/configuration-manager.md" deb.list
+          grep -Fq "/share/doc/ravi/docs/stage25c/unified-cpu-runtime.md" deb.list
           ! grep -Eiq '(\.gguf$|test-fixtures|python|cuda|vulkan|rocm|metal|opencl|build/(local|release))' archive.list deb.list
 
       - name: Validate archive runtime and CPU modules
@@ -182,12 +189,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          release_notes="docs/releases/v${VERSION}.md"
+          test -f "$release_notes"
+          release_title=$(sed -n '1s/^# //p' "$release_notes")
+          test -n "$release_title"
           gh release create "v${VERSION}" \
             "release/ravi-v${VERSION}-linux-x86_64.tar.gz" \
             "release/ravi-v${VERSION}-linux-amd64.deb" \
             release/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --title "Ravi v${VERSION} — Tea Break" \
-            --notes-file docs/releases/v0.2.0-alpha.1.md \
+            --title "$release_title" \
+            --notes-file "$release_notes" \
             --prerelease

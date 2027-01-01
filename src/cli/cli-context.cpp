@@ -347,10 +347,12 @@ void cli_context::write_output_file(const std::string & content) {
     }
 }
 
-bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
+bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings,
+                                      ravi_session_result * session_result) {
     json body = {
         {"messages",          impl->messages},
         {"stream",            true},
+        {"stream_options",    {{"include_usage", true}}},
         // in order to get timings even when we cancel mid-way
         {"timings_per_token", true},
     };
@@ -377,10 +379,22 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             timings.prompt_per_second    = t.value("prompt_per_second",    0.0);
             timings.predicted_per_second = t.value("predicted_per_second", 0.0);
         }
+        if (chunk.contains("usage") && chunk.at("usage").is_object() &&
+                chunk.at("usage").contains("completion_tokens") &&
+                chunk.at("usage").at("completion_tokens").is_number_integer()) {
+            const int64_t count = chunk.at("usage").at("completion_tokens").get<int64_t>();
+            if (count >= 0) {
+                content_out.has_completion_tokens = true;
+                content_out.completion_tokens = static_cast<size_t>(count);
+            }
+        }
         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
             return;
         }
         const auto & choice = chunk.at("choices").at(0);
+        if (choice.contains("finish_reason") && choice.at("finish_reason").is_string()) {
+            content_out.finish_reason = choice.at("finish_reason").get<std::string>();
+        }
         if (!choice.contains("delta")) {
             return;
         }
@@ -401,7 +415,37 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
         }
     });
 
+    const bool cancelled = should_stop();
     cli_context::interrupted().store(false);
+
+    if (session_result) {
+        if (cancelled) {
+            session_result->reason = ravi_session_end_reason::user_cancellation;
+        } else if (content_out.finish_reason == "stop") {
+            session_result->reason = ravi_session_end_reason::generation_end;
+        } else if (content_out.finish_reason == "length") {
+            if (content_out.has_completion_tokens) {
+                session_result->has_generated_tokens = true;
+                session_result->generated_tokens = content_out.completion_tokens;
+            }
+            if (params.n_predict >= 0 && content_out.has_completion_tokens &&
+                    content_out.completion_tokens >= static_cast<size_t>(params.n_predict)) {
+                session_result->reason = ravi_session_end_reason::generation_token_limit;
+                session_result->has_effective_limit = true;
+                session_result->effective_limit = static_cast<size_t>(params.n_predict);
+            } else if (params.n_predict < 0 || content_out.has_completion_tokens) {
+                session_result->reason = ravi_session_end_reason::context_limit;
+            }
+        } else if (err.rfind("failed to connect to ", 0) == 0) {
+            session_result->reason = ravi_session_end_reason::connection_failure;
+        } else if (err.find("timed out") != std::string::npos || err.find("timeout") != std::string::npos) {
+            session_result->reason = ravi_session_end_reason::timeout;
+        }
+        if (content_out.has_completion_tokens && !session_result->has_generated_tokens) {
+            session_result->has_generated_tokens = true;
+            session_result->generated_tokens = content_out.completion_tokens;
+        }
+    }
 
     if (!err.empty()) {
         ui::show_error(format_error_message(err));
@@ -410,7 +454,8 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
     return !stream_error;
 }
 
-int cli_context::run() {
+int cli_context::run(ravi_session_result * session_result) {
+    if (session_result) session_result->reason = ravi_session_end_reason::user_exit;
     add_system_prompt();
 
     std::string modalities = "text";
@@ -498,6 +543,7 @@ int cli_context::run() {
         }
 
         if (should_stop()) {
+            if (session_result) session_result->reason = ravi_session_end_reason::user_cancellation;
             cli_context::interrupted().store(false);
             break;
         }
@@ -626,7 +672,7 @@ int cli_context::run() {
 
         cli_timings timings;
         generated_content content;
-        generate_completion(content, timings);
+        generate_completion(content, timings, session_result);
 
         json assistant_msg = {
             {"role",    "assistant"},

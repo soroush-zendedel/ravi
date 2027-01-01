@@ -1,0 +1,130 @@
+#include "session-result.h"
+
+#include "json.h"
+
+using json = common_json;
+
+ravi_session_end_reason ravi_session_generation_end_reason(bool ended_by_eos, int requested_limit,
+                                                            size_t context_remaining) {
+    if (ended_by_eos) return ravi_session_end_reason::generation_end;
+    if (requested_limit >= 0 && static_cast<size_t>(requested_limit) <= context_remaining) {
+        return ravi_session_end_reason::generation_token_limit;
+    }
+    return ravi_session_end_reason::context_limit;
+}
+
+static const char * reason_code(ravi_session_end_reason reason) {
+    switch (reason) {
+        case ravi_session_end_reason::generation_end: return "generation_end";
+        case ravi_session_end_reason::generation_token_limit: return "generation_token_limit";
+        case ravi_session_end_reason::context_limit: return "context_limit";
+        case ravi_session_end_reason::user_cancellation: return "user_cancellation";
+        case ravi_session_end_reason::user_exit: return "user_exit";
+        case ravi_session_end_reason::authorization_revoked: return "authorization_revoked";
+        case ravi_session_end_reason::afsun_rejection: return "afsun_rejection";
+        case ravi_session_end_reason::unsupported_character: return "unsupported_character";
+        case ravi_session_end_reason::connection_failure: return "connection_failure";
+        case ravi_session_end_reason::timeout: return "timeout";
+        case ravi_session_end_reason::unavailable: return "unavailable";
+    }
+    return "unavailable";
+}
+
+static ravi_session_end_reason reason_from_code(const std::string & code) {
+    if (code == "generation_end") return ravi_session_end_reason::generation_end;
+    if (code == "generation_token_limit") return ravi_session_end_reason::generation_token_limit;
+    if (code == "context_limit") return ravi_session_end_reason::context_limit;
+    if (code == "user_cancellation") return ravi_session_end_reason::user_cancellation;
+    if (code == "user_exit") return ravi_session_end_reason::user_exit;
+    if (code == "authorization_revoked") return ravi_session_end_reason::authorization_revoked;
+    if (code == "afsun_rejection") return ravi_session_end_reason::afsun_rejection;
+    if (code == "unsupported_character") return ravi_session_end_reason::unsupported_character;
+    if (code == "connection_failure") return ravi_session_end_reason::connection_failure;
+    if (code == "timeout") return ravi_session_end_reason::timeout;
+    return ravi_session_end_reason::unavailable;
+}
+
+std::string ravi_session_result_to_json(const ravi_session_result & result) {
+    return json({
+        {"reason", reason_code(result.reason)},
+        {"has_generated_tokens", result.has_generated_tokens},
+        {"generated_tokens", result.generated_tokens},
+        {"has_effective_limit", result.has_effective_limit},
+        {"effective_limit", result.effective_limit},
+    }).dump();
+}
+
+bool ravi_session_result_from_json(const std::string & value, ravi_session_result & result) {
+    const json parsed = json::parse_no_throw(value);
+    if (!parsed.is_object() || !parsed.contains("reason") || !parsed.at("reason").is_string() ||
+            !parsed.contains("has_generated_tokens") || !parsed.at("has_generated_tokens").is_boolean() ||
+            !parsed.contains("generated_tokens") || !parsed.at("generated_tokens").is_number_integer() ||
+            !parsed.contains("has_effective_limit") || !parsed.at("has_effective_limit").is_boolean() ||
+            !parsed.contains("effective_limit") || !parsed.at("effective_limit").is_number_integer()) {
+        return false;
+    }
+    const auto generated_tokens = parsed.at("generated_tokens").get<int64_t>();
+    const auto effective_limit = parsed.at("effective_limit").get<int64_t>();
+    if (generated_tokens < 0 || effective_limit < 0) return false;
+    result.reason = reason_from_code(parsed.at("reason").get<std::string>());
+    result.has_generated_tokens = parsed.at("has_generated_tokens").get<bool>();
+    result.generated_tokens = static_cast<size_t>(generated_tokens);
+    result.has_effective_limit = parsed.at("has_effective_limit").get<bool>();
+    result.effective_limit = static_cast<size_t>(effective_limit);
+    return true;
+}
+
+std::string ravi_session_result_display(const ravi_session_result & result, int process_status) {
+    const bool completed = result.reason == ravi_session_end_reason::generation_end ||
+        result.reason == ravi_session_end_reason::generation_token_limit ||
+        result.reason == ravi_session_end_reason::context_limit;
+    std::string output = completed ? "Session completed\n" : "Session stopped\n";
+    output += "Reason: ";
+    switch (result.reason) {
+        case ravi_session_end_reason::generation_end:
+            output += "Generation ended (EOS or stop condition)";
+            break;
+        case ravi_session_end_reason::generation_token_limit:
+            output += "Generation token limit reached";
+            break;
+        case ravi_session_end_reason::context_limit:
+            output += "Context limit reached";
+            break;
+        case ravi_session_end_reason::user_cancellation:
+            output += "User cancellation";
+            break;
+        case ravi_session_end_reason::user_exit:
+            output += "User exited the chat";
+            break;
+        case ravi_session_end_reason::authorization_revoked:
+            output += "Afsun authorization was revoked";
+            break;
+        case ravi_session_end_reason::afsun_rejection:
+            output += "Afsun rejected the request";
+            break;
+        case ravi_session_end_reason::unsupported_character:
+            output += "Afsun rejected an unsupported character or newline";
+            break;
+        case ravi_session_end_reason::connection_failure:
+            output += "Connection to the inference or Afsun endpoint failed";
+            break;
+        case ravi_session_end_reason::timeout:
+            output += "Inference or Afsun endpoint timed out";
+            break;
+        case ravi_session_end_reason::unavailable:
+            output += process_status == 0 ? "Generation end reason unavailable" :
+                "Inference process exited with status " + std::to_string(process_status) + "; end reason unavailable";
+            break;
+    }
+    output += '\n';
+    if (result.has_generated_tokens) {
+        output += "Generated tokens: " + std::to_string(result.generated_tokens) + '\n';
+    }
+    if (result.has_effective_limit) {
+        output += "Effective generation limit: " + std::to_string(result.effective_limit) + '\n';
+    }
+    if (result.reason == ravi_session_end_reason::unsupported_character) {
+        output += "Check Afsun's authorized layout and Allow newline setting. Ravi does not enable either permission.\n";
+    }
+    return output;
+}

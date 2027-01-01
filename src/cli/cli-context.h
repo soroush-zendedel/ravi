@@ -4,6 +4,7 @@
 
 #include "cli-client.h"
 #include "cli-server.h"
+#include "session-result.h"
 
 #include <atomic>
 #include <memory>
@@ -43,7 +44,7 @@ struct cli_context {
     bool init();
 
     // run the interactive chat loop, returns the process exit code
-    int run();
+    int run(ravi_session_result * session_result = nullptr);
 
     // stop the local server child (if any)
     void shutdown();
@@ -55,8 +56,12 @@ private:
     struct generated_content {
         std::string reasoning;
         std::string content;
+        std::string finish_reason;
+        bool has_completion_tokens = false;
+        size_t completion_tokens = 0;
     };
-    bool generate_completion(generated_content & content_out, cli_timings & timings);
+    bool generate_completion(generated_content & content_out, cli_timings & timings,
+                             ravi_session_result * session_result);
     void fetch_server_props();
     void add_system_prompt();
     void push_user_message(const std::string & text);

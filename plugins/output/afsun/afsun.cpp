@@ -79,7 +79,7 @@ void afsun_output::connect_socket() {
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (root.empty() || root.front() != '/' || path.size() >= sizeof(addr.sun_path)) {
-        throw afsun_error("invalid runtime directory");
+        throw afsun_error("invalid runtime directory", afsun_failure_kind::connection_failure);
     }
     memcpy(addr.sun_path, path.c_str(), path.size() + 1);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -88,7 +88,7 @@ void afsun_output::connect_socket() {
             close(fd);
             fd = -1;
         }
-        throw afsun_error("cannot connect to Afsun external socket");
+        throw afsun_error("cannot connect to Afsun external socket", afsun_failure_kind::connection_failure);
     }
 }
 
@@ -96,12 +96,13 @@ afsun_output::~afsun_output() {
     close(fd); // disconnect cancels any outstanding work
 }
 
-[[noreturn]] void afsun_output::fail(const std::string & message) {
+[[noreturn]] void afsun_output::fail(const std::string & message, afsun_failure_kind kind) {
     if (failure.empty()) {
         failure = message;
+        failure_kind_ = kind;
         shutdown(fd, SHUT_RDWR); // discard pending text; never reconnect an ended session
     }
-    throw afsun_error(failure);
+    throw afsun_error(failure, failure_kind_);
 }
 
 bool afsun_output::cancelled() noexcept {
@@ -111,6 +112,8 @@ bool afsun_output::cancelled() noexcept {
     } catch (const std::exception & e) {
         if (failure.empty()) {
             failure = e.what();
+            failure_kind_ = dynamic_cast<const afsun_error *>(&e)
+                ? static_cast<const afsun_error &>(e).kind : afsun_failure_kind::protocol_rejection;
             shutdown(fd, SHUT_RDWR);
         }
         return true;
@@ -126,13 +129,13 @@ bool afsun_output::ready(clock::time_point deadline) {
             return true;
         }
         if (rc < 0 && errno != EINTR) {
-            fail("socket poll failed");
+            fail("socket poll failed", afsun_failure_kind::connection_failure);
         }
         if (clock::now() >= deadline) {
             return false;
         }
     }
-    fail("interrupted");
+    fail("interrupted", afsun_failure_kind::user_cancellation);
 }
 
 void afsun_output::check() {
@@ -152,17 +155,17 @@ void afsun_output::check() {
 
 void afsun_output::send_request(const json & request) {
     if (!failure.empty()) {
-        fail(failure);
+        fail(failure, failure_kind_);
     }
     if (interrupted.load()) {
-        fail("interrupted");
+        fail("interrupted", afsun_failure_kind::user_cancellation);
     }
     std::string line = request.dump() + "\n";
     if (line.size() > max_line) {
         fail("request exceeds 2048 bytes");
     }
     if (send(fd, line.data(), line.size(), MSG_NOSIGNAL) != (ssize_t) line.size()) {
-        fail("socket write failed");
+        fail("socket write failed", afsun_failure_kind::connection_failure);
     }
 }
 
@@ -189,12 +192,12 @@ bool afsun_output::read_frame(json & reply) {
         ssize_t n = recv(fd, bytes, max_line - buffer.size(), MSG_DONTWAIT);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
             if (!buffer.empty() && clock::now() >= partial_deadline) {
-                fail("partial reply timeout");
+                fail("partial reply timeout", afsun_failure_kind::timeout);
             }
             return false;
         }
         if (n <= 0) {
-            fail("session disconnected");
+            fail("session disconnected", afsun_failure_kind::connection_failure);
         }
         if (buffer.empty()) {
             partial_deadline = clock::now() + seconds(2);
@@ -224,7 +227,10 @@ bool afsun_output::read_frame(json & reply) {
 bool afsun_output::control(const json & reply) {
     if (!(reply.at("ok") == true) || reply.contains("error")) {
         auto error = string_field(reply, "error");
-        fail(identifier(error) ? error : "request denied");
+        const auto kind = error == "unsupported_character" ? afsun_failure_kind::unsupported_character :
+            error == "authorization_revoked" ? afsun_failure_kind::authorization_revoked :
+            afsun_failure_kind::protocol_rejection;
+        fail(identifier(error) ? error : "request denied", kind);
     }
     if (reply.contains("event")) {
         if (!negotiated || reply.size() != 4 || reply.at("event") != "session_state" ||
@@ -259,17 +265,17 @@ bool afsun_output::control(const json & reply) {
 
 void afsun_output::liveness() {
     if (!failure.empty()) {
-        fail(failure);
+        fail(failure, failure_kind_);
     }
     if (interrupted.load()) {
-        fail("interrupted");
+        fail("interrupted", afsun_failure_kind::user_cancellation);
     }
     if (!negotiated) {
         return;
     }
     auto now = clock::now();
     if (probing && now >= probe_deadline) {
-        fail("liveness timeout");
+        fail("liveness timeout", afsun_failure_kind::timeout);
     }
     if (!probing && now >= next_probe) {
         send_request({{"v", 1}, {"op", "capabilities"}, {"session", session}});
@@ -312,7 +318,7 @@ json afsun_output::receive(int timeout, bool completion) {
         liveness();
         auto active_deadline = completion ? (paused ? clock::time_point::max() : completion_deadline) : deadline;
         if (clock::now() >= active_deadline) {
-            fail("reply timeout");
+            fail("reply timeout", afsun_failure_kind::timeout);
         }
         json reply;
         if (read_frame(reply)) {
@@ -339,7 +345,7 @@ void afsun_output::authorize(const std::string & device, const std::string & lay
     auto deadline = clock::now() + seconds(5);
     while (!read_frame(pending)) {
         if (!ready(wakeup(deadline)) || clock::now() >= deadline) {
-            fail("reply timeout");
+            fail("reply timeout", afsun_failure_kind::timeout);
         }
     }
     // Only this exact first response permits a single fresh legacy connection.

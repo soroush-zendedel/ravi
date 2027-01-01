@@ -4,7 +4,7 @@ Ravi is a CPU-only GGUF inference engine for Linux x86_64, developed for RaviOS.
 
 Ravi is derived from the llama.cpp 1.1.1-dev source snapshot imported in commit `634586a`. The original upstream commit identifier is unknown. Ravi keeps the original MIT license, copyright notices, third-party notices, llama and ggml APIs, and upstream attribution. See [LICENSE](LICENSE), [AUTHORS](AUTHORS), and [third-party licenses](licenses/).
 
-Current release target: **v0.2.0-alpha.1 — Tea Break**. See [release notes](docs/releases/v0.2.0-alpha.1.md).
+Current release target: **v0.3.0-alpha.1 — The Human Interface**. See [release notes](docs/releases/v0.3.0-alpha.1.md).
 
 ## Build and run
 

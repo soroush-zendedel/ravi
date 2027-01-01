@@ -40,6 +40,7 @@ jobs:
 
       - name: Check CPU-only runtime package
         run: |
+          bash tests/test-package-version.sh
           scripts/package-ravi-runtime.sh build/release "$RUNNER_TEMP/ravi-package"
           mkdir "$RUNNER_TEMP/ravi-extract"
           archive=$(find "$RUNNER_TEMP/ravi-package" -maxdepth 1 -type f -name 'ravi-v*-linux-x86_64.tar.gz' -print -quit)

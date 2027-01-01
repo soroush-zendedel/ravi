@@ -107,6 +107,16 @@ The owner reported successful physical validation of the current TUI and
 saved-profile workflow using the non-OpenMP Human-capable build. This report
 does not add physical timing, CPU-placement, or energy observations.
 
+For this release, the owner also reported successful physical testing of the
+unified standard Ravi runtime and its TUI, with no observed issues. Earlier
+owner reports remain distinct: live Afsun typing-speed changes and
+pause/resume/revocation behavior are recorded in the
+[Stage 23B Afsun record](../afsun.md#owner-reported-stage-23b-physical-validation),
+profile persistence in the [Stage 25 guide](../stage25/configuration-manager.md),
+and the observed CPU activity change with typing speed in the
+[Explicit Compute record](../stage24c/explicit-compute.md#validation-and-owner-observation).
+None of those owner reports supplies physical timing or energy measurements.
+
 The portable release preset continues to build one runtime for one archive
 and one Debian package. All dynamically dispatched CPU backend modules come
 from that same `GGML_OPENMP=OFF` build. The package script checks every staged

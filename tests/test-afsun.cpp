@@ -1,6 +1,9 @@
 #include "afsun.h"
 #include "arg.h"
+#include "configuration.h"
 #include "json.h"
+#include "ravi-tui.h"
+#include "session-result.h"
 #include "unicode.h"
 
 #include <atomic>
@@ -25,6 +28,81 @@
 
 using namespace std::chrono;
 using json = common_json;
+static void require(bool ok);
+
+static void settings_and_results() {
+    char xdg[] = "/tmp/ravi-settings-XXXXXX";
+    require(mkdtemp(xdg) != nullptr);
+    const char * old_xdg_value = getenv("XDG_CONFIG_HOME");
+    const std::string old_xdg = old_xdg_value ? old_xdg_value : "";
+    const bool had_xdg = old_xdg_value != nullptr;
+    const char * old_predict_value = getenv("LLAMA_ARG_N_PREDICT");
+    const std::string old_predict = old_predict_value ? old_predict_value : "";
+    const bool had_predict = old_predict_value != nullptr;
+    require(setenv("XDG_CONFIG_HOME", xdg, 1) == 0 && unsetenv("LLAMA_ARG_N_PREDICT") == 0);
+    try {
+        require(mkdir((std::string(xdg) + "/ravi").c_str(), 0700) == 0);
+        ravi_configuration config;
+        config.selected_profile = "focused";
+        config.profiles.emplace("focused", ravi_configuration_profile{"focused", {}});
+        ravi_configuration_save(config, ravi_configuration_path());
+        std::string error;
+        auto values = ravi_tui_inference_settings(config, "focused", error);
+        require(error.empty() && values.size() == 8);
+        require(values[0].find("Context size: ") == 0 && values[0].find(" (default)") != std::string::npos);
+        require(values[1].find("Generation token limit: ") == 0 && values[1].find(" (default)") != std::string::npos);
+        require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
+
+        config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"}};
+        ravi_configuration_save(config, ravi_configuration_path());
+        values = ravi_tui_inference_settings(config, "focused", error);
+        require(error.empty() && values[0].find("Context size: 4096 (profile)") == 0);
+        require(values[1].find("Generation token limit: 256 (profile)") == 0);
+        require(values[4].find("Temperature: 0.7 (profile)") == 0);
+
+        require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);
+        values = ravi_tui_inference_settings(config, "focused", error);
+        require(error.empty() && values[1].find("Generation token limit: 128 (environment)") == 0);
+    } catch (...) {
+        if (had_xdg) setenv("XDG_CONFIG_HOME", old_xdg.c_str(), 1); else unsetenv("XDG_CONFIG_HOME");
+        if (had_predict) setenv("LLAMA_ARG_N_PREDICT", old_predict.c_str(), 1); else unsetenv("LLAMA_ARG_N_PREDICT");
+        unlink((std::string(xdg) + "/ravi/config.json").c_str());
+        rmdir((std::string(xdg) + "/ravi").c_str());
+        rmdir(xdg);
+        throw;
+    }
+    if (had_xdg) setenv("XDG_CONFIG_HOME", old_xdg.c_str(), 1); else unsetenv("XDG_CONFIG_HOME");
+    if (had_predict) setenv("LLAMA_ARG_N_PREDICT", old_predict.c_str(), 1); else unsetenv("LLAMA_ARG_N_PREDICT");
+    unlink((std::string(xdg) + "/ravi/config.json").c_str());
+    rmdir((std::string(xdg) + "/ravi").c_str());
+    rmdir(xdg);
+
+    ravi_session_result input;
+    input.reason = ravi_session_end_reason::generation_token_limit;
+    input.has_generated_tokens = true;
+    input.generated_tokens = 256;
+    input.has_effective_limit = true;
+    input.effective_limit = 256;
+    ravi_session_result output;
+    require(ravi_session_result_from_json(ravi_session_result_to_json(input), output));
+    const auto limit_text = ravi_session_result_display(output, 0);
+    require(limit_text.find("Generation token limit reached") != std::string::npos &&
+            limit_text.find("Generated tokens: 256") != std::string::npos &&
+            limit_text.find("Effective generation limit: 256") != std::string::npos);
+    input.reason = ravi_session_end_reason::generation_end;
+    require(ravi_session_result_display(input, 0).find("EOS or stop condition") != std::string::npos);
+    input.reason = ravi_session_end_reason::unsupported_character;
+    require(ravi_session_result_display(input, 1).find("Allow newline setting") != std::string::npos);
+    input.reason = ravi_session_end_reason::authorization_revoked;
+    require(ravi_session_result_display(input, 1).find("authorization was revoked") != std::string::npos);
+    input.reason = ravi_session_end_reason::user_cancellation;
+    require(ravi_session_result_display(input, 130).find("User cancellation") != std::string::npos);
+    input.reason = ravi_session_end_reason::unavailable;
+    require(ravi_session_result_display(input, 1).find("end reason unavailable") != std::string::npos);
+    require(ravi_session_generation_end_reason(true, 256, 1024) == ravi_session_end_reason::generation_end);
+    require(ravi_session_generation_end_reason(false, 256, 1024) == ravi_session_end_reason::generation_token_limit);
+    require(ravi_session_generation_end_reason(false, 1024, 256) == ravi_session_end_reason::context_limit);
+}
 
 static void require(bool ok) {
     if (!ok) {
@@ -226,6 +304,10 @@ static void protocol() {
                 out.finish();
                 return "success";
             } catch (const afsun_error & e) {
+                if (mode == "unsupported_character") require(e.kind == afsun_failure_kind::unsupported_character);
+                if (mode == "idle") require(e.kind == afsun_failure_kind::authorization_revoked);
+                if (mode == "denied") require(e.kind == afsun_failure_kind::protocol_rejection);
+                if (mode == "disconnect") require(e.kind == afsun_failure_kind::connection_failure);
                 return e.what();
             }
         });
@@ -805,6 +887,8 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     endpoint peer;
     int diagnostic[2];
     require(pipe(diagnostic) == 0);
+    int session_result_pipe[2];
+    require(pipe(session_result_pipe) == 0);
     FILE * terminal = tmpfile();
     require(terminal);
     std::string prompt = "Write a story about a green boat.";
@@ -817,6 +901,9 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     auto pid = fork();
     require(pid >= 0);
     if (!pid) {
+        close(session_result_pipe[0]);
+        const auto result_fd = std::to_string(session_result_pipe[1]);
+        setenv("RAVI_TUI_RESULT_FD", result_fd.c_str(), 1);
         if (signature_mode) {
             cpu_set_t allowed;
             CPU_ZERO(&allowed);
@@ -866,6 +953,7 @@ static std::string producer_backpressure(const char * cli, const char * model, c
         }
         _exit(127);
     }
+    close(session_result_pipe[1]);
     close(diagnostic[1]);
     producer_trace_reader trace{diagnostic[0], pid, scenario, {}, {}};
     trace.wait("model_load_end");
@@ -969,6 +1057,26 @@ static std::string producer_backpressure(const char * cli, const char * model, c
     int status;
     rusage usage{};
     require(wait4(pid, &status, 0, &usage) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::string session_json;
+    char result_buffer[256];
+    for (;;) {
+        const ssize_t count = read(session_result_pipe[0], result_buffer, sizeof(result_buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        session_json.append(result_buffer, static_cast<size_t>(count));
+    }
+    close(session_result_pipe[0]);
+    ravi_session_result session_result;
+    require(ravi_session_result_from_json(session_json, session_result));
+    if (!owner_defaults) {
+        require(session_result.reason == ravi_session_end_reason::generation_token_limit);
+        require(session_result.has_generated_tokens && session_result.generated_tokens == 40);
+        require(session_result.has_effective_limit && session_result.effective_limit == 40);
+    } else {
+        require(session_result.reason == ravi_session_end_reason::generation_end);
+        require(session_result.has_generated_tokens && session_result.has_effective_limit);
+        require(session_result.generated_tokens < session_result.effective_limit);
+    }
     cpu_samples.stop();
     rewind(terminal);
     require(fgetc(terminal) == EOF);
@@ -996,6 +1104,7 @@ int main(int argc, char ** argv) try {
     setbuf(stdout, nullptr);
     alarm(240);
     if (argc == 1) {
+        settings_and_results();
         arguments();
         protocol();
         negotiation();
