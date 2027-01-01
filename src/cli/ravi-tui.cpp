@@ -495,7 +495,7 @@ static void inference_screen(tui_terminal & terminal, ravi_configuration & confi
     auto active = ensure_profile(terminal, config);
     if (!active) return;
     const std::vector<std::string> keys = {"--ctx-size", "--predict", "--batch-size", "--ubatch-size", "--temp", "--top-k", "--top-p", "--repeat-penalty", "--hesitation", "--hesitation-tolerance"};
-    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop", "Hesitation tolerance 0-1"};
+    const std::vector<std::string> labels = {"Context size", "Generation token limit", "Batch size", "Micro-batch size", "Temperature", "Top K", "Top P", "Repeat penalty", "Hesitation off|observe|stop|pause", "Hesitation tolerance 0-1"};
     for (;;) {
         std::string error;
         std::vector<std::string> entries = ravi_tui_inference_settings(config, *active, error);

@@ -349,6 +349,12 @@ void cli_context::write_output_file(const std::string & content) {
 
 bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings,
                                       ravi_session_result * session_result) {
+    if (session_result && params.sampling.hesitation != "off") {
+        session_result->hesitation_mode = params.sampling.hesitation;
+        session_result->hesitation_tolerance = params.sampling.hesitation_active_tolerance
+            ? params.sampling.hesitation_active_tolerance->load(std::memory_order_relaxed)
+            : params.sampling.hesitation_tolerance;
+    }
     json body = {
         {"messages",          impl->messages},
         {"stream",            true},
@@ -427,6 +433,12 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
     cli_context::interrupted().store(false);
 
     if (session_result) {
+        if (params.sampling.hesitation != "off") {
+            session_result->hesitation_mode = params.sampling.hesitation;
+            session_result->hesitation_tolerance = params.sampling.hesitation_active_tolerance
+                ? params.sampling.hesitation_active_tolerance->load(std::memory_order_relaxed)
+                : params.sampling.hesitation_tolerance;
+        }
         if (cancelled) {
             session_result->reason = ravi_session_end_reason::user_cancellation;
         } else if (content_out.finish_reason == "stop") {

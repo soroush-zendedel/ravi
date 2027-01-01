@@ -167,6 +167,13 @@ int main() {
     assert(parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "observe", "--hesitation-tolerance", "0.35"}, hesitation_params));
     assert(hesitation_params.sampling.hesitation == "observe");
     assert(std::abs(hesitation_params.sampling.hesitation_tolerance - 0.35f) < 1e-6f);
+    common_params pause_params;
+    assert(parse_args({"ravi", "--offline", "-m", "model.gguf", "--compute-policy", "human", "--hesitation", "pause"}, pause_params));
+    assert(pause_params.sampling.hesitation == "pause");
+    common_params unsupported_pause_params;
+    assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "pause"}, unsupported_pause_params));
+    common_params afsun_pause_params;
+    assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--output", "afsun", "--hesitation", "pause"}, afsun_pause_params));
     common_params invalid_hesitation_params;
     assert(!parse_args({"ravi", "--offline", "-m", "model.gguf", "--hesitation", "stop", "--hesitation-tolerance", "1.01"}, invalid_hesitation_params));
 

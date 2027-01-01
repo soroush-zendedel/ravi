@@ -54,13 +54,14 @@ static void settings_and_results() {
         require(values[4].find("Temperature: ") == 0 && values[4].find(" (default)") != std::string::npos);
 
         config.profiles.at("focused").settings = {{"--ctx-size", "4096"}, {"--predict", "256"}, {"--temp", "0.7"},
-            {"--hesitation", "observe"}, {"--hesitation-tolerance", "0.35"}};
+            {"--compute-policy", "human"},
+            {"--hesitation", "pause"}, {"--hesitation-tolerance", "0.35"}};
         ravi_configuration_save(config, ravi_configuration_path());
         values = ravi_tui_inference_settings(config, "focused", error);
         require(error.empty() && values[0].find("Context size: 4096 (profile)") == 0);
         require(values[1].find("Generation token limit: 256 (profile)") == 0);
         require(values[4].find("Temperature: 0.7 (profile)") == 0);
-        require(values[8].find("Hesitation mode: observe (profile)") == 0);
+        require(values[8].find("Hesitation mode: pause (profile)") == 0);
         require(values[9].find("Hesitation tolerance: 0.35 (profile)") == 0);
 
         require(setenv("LLAMA_ARG_N_PREDICT", "128", 1) == 0);

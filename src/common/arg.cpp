@@ -1381,6 +1381,14 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             if (!ctx_arg.params.server_base.empty()) {
                 throw std::invalid_argument("hesitation requires Ravi's managed local inference runtime, not --server-base");
             }
+            if (ctx_arg.params.sampling.hesitation == "pause" && ctx_arg.params.output_afsun) {
+                throw std::invalid_argument("hesitation pause is supported only by terminal output; Afsun resume controls are not available yet");
+            }
+            if (ctx_arg.params.sampling.hesitation == "pause" &&
+                    (ctx_arg.params.compute.policy != common_compute_policy::human ||
+                     ctx_arg.params.compute.decode.poll != 0 || ctx_arg.params.compute.prefill.poll != 0)) {
+                throw std::invalid_argument("hesitation pause requires --compute-policy human with both decode and prefill polling disabled (poll 0 and poll-batch 0)");
+            }
         }
         if (ctx_arg.params.usage) {
             common_params_print_usage(ctx_arg);
@@ -1622,18 +1630,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
-        {"--hesitation"}, "off|observe|stop",
-        "measure raw next-token uncertainty, or stop before a token exceeds the configured tolerance (default: off)",
+        {"--hesitation"}, "off|observe|stop|pause",
+        "observe uncertainty, stop above tolerance, or wait for an interactive terminal adjustment (default: off)",
         [](common_params & params, const std::string & value) {
-            if (value != "off" && value != "observe" && value != "stop") {
-                throw std::invalid_argument("--hesitation must be off, observe, or stop");
+            if (value != "off" && value != "observe" && value != "stop" && value != "pause") {
+                throw std::invalid_argument("--hesitation must be off, observe, stop, or pause");
             }
             params.sampling.hesitation = value;
         }
     ).set_examples({LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--hesitation-tolerance"}, "VALUE",
-        "maximum allowed raw-logit uncertainty for --hesitation stop (normalized 0 to 1; higher permits more uncertainty)",
+        "maximum allowed raw-logit uncertainty for --hesitation stop or pause (normalized 0 to 1; higher permits more uncertainty)",
         [](common_params & params, const std::string & value) {
             size_t used = 0;
             float parsed;

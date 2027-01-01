@@ -74,11 +74,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
 // Optional pre-sampling uncertainty gate. The score is 1 - max probability
 // under a unit-temperature softmax of the raw logits.
-void common_sampler_set_hesitation(struct common_sampler * gsmpl, bool stop, float tolerance);
+void common_sampler_set_hesitation(struct common_sampler * gsmpl, const std::string & mode, float tolerance);
+void common_sampler_set_hesitation(struct common_sampler * gsmpl, bool stop, float tolerance); // Stage 26D compatibility
 bool common_sampler_hesitation_stopped(const struct common_sampler * gsmpl);
+bool common_sampler_hesitation_paused(const struct common_sampler * gsmpl);
 bool common_sampler_hesitation_invalid(const struct common_sampler * gsmpl);
 float common_sampler_hesitation_max(const struct common_sampler * gsmpl);
 size_t common_sampler_hesitation_scored(const struct common_sampler * gsmpl);
+float common_sampler_hesitation_score(const struct common_sampler * gsmpl);
+float common_sampler_hesitation_tolerance(const struct common_sampler * gsmpl);
+void common_sampler_set_hesitation_tolerance(struct common_sampler * gsmpl, float tolerance);
+bool common_sampler_hesitation_pending_permitted(const struct common_sampler * gsmpl);
+llama_token common_sampler_hesitation_resume_pending(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
 // generalized version of common_sampler_sample
 //

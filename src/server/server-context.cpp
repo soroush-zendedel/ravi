@@ -35,6 +35,9 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -2050,8 +2053,11 @@ private:
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                 if (task.params.sampling.hesitation != "off") {
-                    common_sampler_set_hesitation(slot.smpl.get(), task.params.sampling.hesitation == "stop",
-                                                  task.params.sampling.hesitation_tolerance);
+                    const float active_tolerance = task.params.sampling.hesitation_active_tolerance
+                        ? task.params.sampling.hesitation_active_tolerance->load(std::memory_order_relaxed)
+                        : task.params.sampling.hesitation_tolerance;
+                    common_sampler_set_hesitation(slot.smpl.get(), task.params.sampling.hesitation,
+                                                  active_tolerance);
                 }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
@@ -2128,6 +2134,91 @@ private:
         n_empty_consecutive = 0;
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        return true;
+    }
+
+    bool wait_for_hesitation_resume(server_slot & slot, int tok_idx, llama_token & token) {
+        common_sampler * sampler = slot.smpl.get();
+        bool user_paused = false;
+        const auto report = [&]() {
+            const float score = common_sampler_hesitation_score(sampler);
+            const float tolerance = common_sampler_hesitation_tolerance(sampler);
+            const bool uncertainty_blocks = !common_sampler_hesitation_pending_permitted(sampler);
+            fprintf(stderr,
+                    "\nPause reason: %s%s. Uncertainty %.6f; active tolerance %.6f; minimum to continue %.6f. "
+                    "Press + or - then Enter to adjust, p then Enter to toggle a separate user pause, or q then Enter to cancel.\n",
+                    uncertainty_blocks ? "token uncertainty" : "user pause",
+                    uncertainty_blocks && user_paused ? " plus user pause" : "",
+                    score, tolerance, score);
+            fflush(stderr);
+        };
+        report();
+
+        while (!common_sampler_hesitation_pending_permitted(sampler) || user_paused) {
+            if (slot.task->params.sampling.hesitation_cancel &&
+                    slot.task->params.sampling.hesitation_cancel->load(std::memory_order_relaxed)) {
+                send_error(slot, "session cancelled during hesitation pause", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            const int ready = ::poll(&input, 1, 250);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                send_error(slot, "terminal control input failed during hesitation pause", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+            if (ready == 0) continue;
+            if (input.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                send_error(slot, "terminal control input closed during hesitation pause", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+
+            char commands[64];
+            const ssize_t count = ::read(STDIN_FILENO, commands, sizeof(commands));
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                send_error(slot, "cannot read hesitation pause control", ERROR_TYPE_SERVER);
+                slot.release();
+                return false;
+            }
+            for (ssize_t i = 0; i < count; ++i) {
+                const char command = commands[i];
+                if (command == '+') {
+                    const float tolerance = std::min(1.0f, common_sampler_hesitation_tolerance(sampler) + 0.05f);
+                    common_sampler_set_hesitation_tolerance(sampler, tolerance);
+                    if (slot.task->params.sampling.hesitation_active_tolerance) {
+                        slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);
+                    }
+                } else if (command == '-') {
+                    const float tolerance = std::max(0.0f, common_sampler_hesitation_tolerance(sampler) - 0.05f);
+                    common_sampler_set_hesitation_tolerance(sampler, tolerance);
+                    if (slot.task->params.sampling.hesitation_active_tolerance) {
+                        slot.task->params.sampling.hesitation_active_tolerance->store(tolerance, std::memory_order_relaxed);
+                    }
+                } else if (command == 'p' || command == 'P') {
+                    user_paused = !user_paused;
+                } else if (command == 'q' || command == 'Q' || command == '\x03') {
+                    if (slot.task->params.sampling.hesitation_cancel) {
+                        slot.task->params.sampling.hesitation_cancel->store(true, std::memory_order_relaxed);
+                    }
+                    send_error(slot, "session cancelled during hesitation pause", ERROR_TYPE_SERVER);
+                    slot.release();
+                    return false;
+                }
+            }
+            report();
+        }
+
+        token = common_sampler_hesitation_resume_pending(sampler, slot.ctx_tgt, tok_idx);
+        if (token == LLAMA_TOKEN_NULL) {
+            send_error(slot, "pending token distribution could not resume after hesitation pause", ERROR_TYPE_SERVER);
+            slot.release();
+            return false;
+        }
         return true;
     }
 
@@ -4871,9 +4962,14 @@ private:
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
-            if (slot.task->params.sampling.hesitation == "stop" && common_sampler_hesitation_invalid(slot.smpl.get())) {
+            if ((slot.task->params.sampling.hesitation == "stop" || slot.task->params.sampling.hesitation == "pause") &&
+                    common_sampler_hesitation_invalid(slot.smpl.get())) {
                 send_error(slot, "hesitation uncertainty requires finite raw logits; disable backend sampling", ERROR_TYPE_INVALID_REQUEST);
                 slot.release();
+                return;
+            }
+            if (common_sampler_hesitation_paused(slot.smpl.get()) &&
+                    !wait_for_hesitation_resume(slot, tok_idx, id)) {
                 return;
             }
             if (common_sampler_hesitation_stopped(slot.smpl.get())) {
